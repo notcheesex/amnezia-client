@@ -605,8 +605,8 @@ class AmneziaActivity : QtActivity() {
      */
     @MainThread
     private fun checkVpnPermission(
-        onPermissionGranted: () -> Unit,
-        onPermissionDenied: () -> Unit = {}
+        onPermissionDenied: () -> Unit = {},
+        onPermissionGranted: () -> Unit
     ) {
         Log.d(TAG, "Check VPN permission")
         VpnService.prepare(applicationContext)?.let { intent ->
