@@ -25,4 +25,15 @@
     <string name="openNotificationSettings">Открыть настройки уведомлений</string>
 
     <string name="tvNoFileBrowser">Пожалуйста, установите приложение для просмотра файлов</string>
+
+    <string name="alertNotificationChannelName">Оповещения Kill Switch</string>
+    <string name="alertNotificationChannelDescription">Уведомления о прерывании защиты Kill Switch</string>
+    <string name="killSwitchNotificationTitle">AmneziaVPN — Kill Switch</string>
+    <string name="killSwitchTrafficBlocked">Интернет-трафик заблокирован</string>
+    <string name="killSwitchReconnecting">Переподключение — трафик заблокирован</string>
+    <string name="killSwitchReconnect">Переподключить</string>
+    <string name="killSwitchUnblock">Разблокировать</string>
+    <string name="killSwitchTileBlocked">Заблокировано</string>
+    <string name="killSwitchRevokedTitle">Защита Kill Switch остановлена</string>
+    <string name="killSwitchRevokedMessage">VPN был отключён системой Android или другим приложением. Интернет-трафик больше не блокируется.</string>
 </resources>

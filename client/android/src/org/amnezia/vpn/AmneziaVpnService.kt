@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
 import android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
+import android.net.IpPrefix
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -16,12 +17,15 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.Process
 import androidx.annotation.MainThread
+import androidx.annotation.RequiresApi
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
+import java.io.IOException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.LazyThreadSafetyMode.NONE
@@ -47,12 +51,14 @@ import org.amnezia.vpn.protocol.ProtocolState.DISCONNECTED
 import org.amnezia.vpn.protocol.ProtocolState.DISCONNECTING
 import org.amnezia.vpn.protocol.ProtocolState.RECONNECTING
 import org.amnezia.vpn.protocol.ProtocolState.UNKNOWN
+import org.amnezia.vpn.protocol.VPN_SESSION_NAME
 import org.amnezia.vpn.protocol.VpnException
 import org.amnezia.vpn.protocol.VpnStartException
 import org.amnezia.vpn.protocol.putStatus
 import org.amnezia.vpn.util.LoadLibraryException
 import org.amnezia.vpn.util.Log
 import org.amnezia.vpn.util.Prefs
+import org.amnezia.vpn.util.net.InetNetwork
 import org.amnezia.vpn.util.net.NetworkState
 import org.amnezia.vpn.util.net.TrafficStats
 import org.json.JSONException
@@ -62,13 +68,28 @@ private const val TAG = "AmneziaVpnService"
 
 const val ACTION_DISCONNECT = "org.amnezia.vpn.action.disconnect"
 const val ACTION_CONNECT = "org.amnezia.vpn.action.connect"
+const val ACTION_DISABLE_KILL_SWITCH = "org.amnezia.vpn.action.disable_kill_switch"
+const val ACTION_SET_KILL_SWITCH_CONFIG = "org.amnezia.vpn.action.set_kill_switch_config"
 
 const val MSG_VPN_CONFIG = "VPN_CONFIG"
 const val MSG_ERROR = "ERROR"
 const val MSG_SAVE_LOGS = "SAVE_LOGS"
 const val MSG_CLIENT_NAME = "CLIENT_NAME"
+const val MSG_KILL_SWITCH_ENABLED = "KILL_SWITCH_ENABLED"
+const val MSG_STRICT_KILL_SWITCH_ENABLED = "STRICT_KILL_SWITCH_ENABLED"
+const val MSG_IS_BLOCKING = "IS_BLOCKING"
+const val MSG_IS_ALWAYS_ON = "IS_ALWAYS_ON"
+const val MSG_IS_LOCKDOWN = "IS_LOCKDOWN"
 
 const val AFTER_PERMISSION_CHECK = "AFTER_PERMISSION_CHECK"
+const val EXTRA_ENABLE_BLOCKING = "ENABLE_BLOCKING"
+const val EXTRA_SOFT_KILL_SWITCH = "EXTRA_SOFT_KILL_SWITCH"
+const val EXTRA_STRICT_KILL_SWITCH = "EXTRA_STRICT_KILL_SWITCH"
+
+internal const val PREFS_KILL_SWITCH_ENABLED = "KILL_SWITCH_ENABLED"
+internal const val PREFS_STRICT_KILL_SWITCH_ENABLED = "STRICT_KILL_SWITCH_ENABLED"
+internal const val PREFS_KILL_SWITCH_INITIALIZED = "KILL_SWITCH_INITIALIZED"
+
 private const val PREFS_CONFIG_KEY = "LAST_CONF"
 private const val PREFS_SERVER_NAME = "LAST_SERVER_NAME"
 private const val PREFS_SERVER_INDEX = "LAST_SERVER_INDEX"
@@ -100,6 +121,7 @@ open class AmneziaVpnService : VpnService() {
     private var connectionJob: Job? = null
     private var disconnectionJob: Job? = null
     private var trafficStatsUpdateJob: Job? = null
+    private var stopServiceJob: Job? = null
     // private var statisticsSendingJob: Job? = null
     private lateinit var networkState: NetworkState
     private lateinit var trafficStats: TrafficStats
@@ -109,6 +131,35 @@ open class AmneziaVpnService : VpnService() {
     private var screenOffReceiver: BroadcastReceiver? = null
     private val clientMessengers = ConcurrentHashMap<Messenger, IpcMessenger>()
 
+    private val tunLock = Any()
+
+    @Volatile
+    private var blockingTunFd: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var killSwitchConfig: KillSwitchConfig = KillSwitchConfig()
+
+    @Volatile
+    private var isUserInitiatedDisconnect = false
+
+    @Volatile
+    private var isRevoked = false
+
+    @Volatile
+    private var isInternalHandoffRevoke = false
+
+    @Volatile
+    private var isDestroying = false
+
+    @Volatile
+    private var activeConfigJson: JSONObject? = null
+
+    private val isBlocking: Boolean
+        get() = blockingTunFd != null
+
+    private val hasSavedConfig: Boolean
+        get() = Prefs.load<String>(PREFS_CONFIG_KEY).isNotBlank()
+
     private val isActivityConnected
         get() = clientMessengers.any { it.value.name == ACTIVITY_MESSENGER_NAME }
 
@@ -117,6 +168,23 @@ open class AmneziaVpnService : VpnService() {
         connectionJob = null
         disconnectionJob?.cancel()
         disconnectionJob = null
+
+        val shouldBlock = !isUserInitiatedDisconnect &&
+            !isRevoked &&
+            !isDestroying &&
+            KillSwitchPolicy.shouldBlockOnUnexpectedDrop(killSwitchConfig)
+        if (shouldBlock) {
+            establishBlackholeTun(KillSwitchPolicy.blockModeForDrop(killSwitchConfig))
+        }
+        try {
+            vpnProto?.protocol?.stopVpn()
+        } catch (stopErr: Exception) {
+            Log.w(TAG, "Error stopping protocol after failure: ${stopErr.message}")
+        }
+        if (!shouldBlock) {
+            closeBlackholeTun()
+        }
+
         protocolState.value = DISCONNECTED
         when (e) {
             is IllegalArgumentException,
@@ -145,6 +213,8 @@ open class AmneziaVpnService : VpnService() {
                         val messenger = IpcMessenger(msg.replyTo, clientName)
                         clientMessengers[msg.replyTo] = messenger
                         Log.d(TAG, "Messenger client '$clientName' was registered")
+                        sendKillSwitchStateTo(messenger)
+                        sendOsLockdownStatusTo(messenger)
                         // if (clientName == ACTIVITY_MESSENGER_NAME && isConnected) launchSendingStatistics()
                     }
 
@@ -170,6 +240,8 @@ open class AmneziaVpnService : VpnService() {
                                     putStatus(this@AmneziaVpnService.protocolState.value)
                                 }
                             }
+                            sendKillSwitchStateTo(clientMessenger)
+                            sendOsLockdownStatusTo(clientMessenger)
                         }
                     }
 
@@ -179,6 +251,23 @@ open class AmneziaVpnService : VpnService() {
 
                     Action.SET_SAVE_LOGS -> {
                         Log.saveLogs = msg.data.getBoolean(MSG_SAVE_LOGS)
+                    }
+
+                    Action.SET_KILL_SWITCH_CONFIG -> {
+                        val soft = msg.data.getBoolean(MSG_KILL_SWITCH_ENABLED, false)
+                        val strict = msg.data.getBoolean(MSG_STRICT_KILL_SWITCH_ENABLED, false)
+                        handleSetKillSwitchConfig(soft, strict)
+                    }
+
+                    Action.DISABLE_KILL_SWITCH_BLOCK -> {
+                        handleDisableKillSwitchBlock()
+                    }
+
+                    Action.REQUEST_OS_LOCKDOWN_STATUS -> {
+                        clientMessengers[msg.replyTo]?.let { clientMessenger ->
+                            sendOsLockdownStatusTo(clientMessenger)
+                        }
+                        persistOsLockdownStatus()
                     }
                 }
             }
@@ -210,18 +299,46 @@ open class AmneziaVpnService : VpnService() {
         mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + connectionExceptionHandler)
         loadServerData()
+        loadKillSwitchConfig()
         launchProtocolStateHandler()
         networkState = NetworkState(this, ::reconnect)
         trafficStats = TrafficStats()
         registerBroadcastReceivers()
+        persistOsLockdownStatus()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val isAlwaysOn = intent != null && intent.action == SERVICE_INTERFACE
+        cancelPendingStopService()
+        isRevoked = false
+        isInternalHandoffRevoke = false
+        isUserInitiatedDisconnect = false
+        loadKillSwitchConfig(intent)
 
-        if (isAlwaysOn) {
+        val isAlwaysOnStart = intent != null && intent.action == SERVICE_INTERFACE
+        val isEnableBlockingStart = intent?.getBooleanExtra(EXTRA_ENABLE_BLOCKING, false) == true
+
+        if (isAlwaysOnStart) {
             Log.d(TAG, "Start service via Always-on")
-            connect()
+            if (KillSwitchPolicy.shouldBlockBeforeConnect(killSwitchConfig)) {
+                establishBlackholeTun(KillSwitchPolicy.blockModeForDrop(killSwitchConfig))
+            }
+            val savedConfig = Prefs.load<String>(PREFS_CONFIG_KEY)
+            if (savedConfig.isNotBlank()) {
+                connect(savedConfig)
+            } else if (killSwitchConfig.strictEnabled) {
+                establishBlackholeTun(BlockMode.STRICT)
+                protocolState.value = DISCONNECTED
+            }
+        } else if (isEnableBlockingStart) {
+            Log.d(TAG, "Start service in Kill Switch blocking mode")
+            if (killSwitchConfig.strictEnabled) {
+                if (establishBlackholeTun(BlockMode.STRICT)) {
+                    serviceNotification.cancelKillSwitchRevokedAlert()
+                }
+            }
+            if (isUnknown) {
+                protocolState.value = DISCONNECTED
+            }
         } else if (intent?.getBooleanExtra(AFTER_PERMISSION_CHECK, false) == true) {
             Log.d(TAG, "Start service after permission check")
             connect()
@@ -229,17 +346,27 @@ open class AmneziaVpnService : VpnService() {
             Log.d(TAG, "Start service")
             connect(intent?.getStringExtra(MSG_VPN_CONFIG))
         }
+
         ServiceCompat.startForeground(
             this, NOTIFICATION_ID,
-            serviceNotification.buildNotification(serverName, vpnProto?.label, protocolState.value),
+            serviceNotification.buildNotification(
+                serverName,
+                vpnProto?.label,
+                protocolState.value,
+                isBlocking,
+                hasSavedConfig
+            ),
             foregroundServiceTypeCompat
         )
+        persistOsLockdownStatus()
+        broadcastOsLockdownStatus()
         return START_REDELIVER_INTENT
     }
 
     override fun onBind(intent: Intent?): IBinder? {
         Log.d(TAG, "onBind by $intent")
         if (intent?.action == SERVICE_INTERFACE) return super.onBind(intent)
+        cancelPendingStopService()
         isServiceBound = true
         return vpnServiceMessenger.binder
     }
@@ -249,7 +376,9 @@ open class AmneziaVpnService : VpnService() {
         if (intent?.action != SERVICE_INTERFACE) {
             if (clientMessengers.isEmpty()) {
                 isServiceBound = false
-                if (isUnknown || isDisconnected) stopService()
+                if (!KillSwitchPolicy.shouldKeepServiceAlive(protocolState.value, isBlocking, isServiceBound)) {
+                    stopService()
+                }
             }
         }
         return true
@@ -258,6 +387,7 @@ open class AmneziaVpnService : VpnService() {
     override fun onRebind(intent: Intent?) {
         Log.d(TAG, "onRebind by $intent")
         if (intent?.action != SERVICE_INTERFACE) {
+            cancelPendingStopService()
             isServiceBound = true
         }
         super.onRebind(intent)
@@ -267,29 +397,40 @@ open class AmneziaVpnService : VpnService() {
         Log.d(TAG, "onRevoke")
         // Calls to onRevoke() method may not happen on the main thread of the process
         mainScope.launch {
-            disconnect()
+            handleRevoke()
         }
     }
 
     override fun onDestroy() {
         Log.d(TAG, "Destroy service")
+        isDestroying = true
+        cancelPendingStopService()
         unregisterBroadcastReceivers()
         runBlocking {
-            disconnect()
+            disconnect(forceUnblock = true)
             disconnectionJob?.join()
         }
+        closeBlackholeTun()
         connectionScope.cancel()
         mainScope.cancel()
         super.onDestroy()
     }
 
+    private fun cancelPendingStopService() {
+        stopServiceJob?.cancel()
+        stopServiceJob = null
+    }
+
     private fun stopService() {
         Log.d(TAG, "Stop service")
+        cancelPendingStopService()
         // the coroutine below will be canceled during the onDestroy call
-        mainScope.launch {
+        stopServiceJob = mainScope.launch {
             delay(STOP_SERVICE_TIMEOUT)
-            Log.w(TAG, "Stop service timeout, kill process")
-            Process.killProcess(Process.myPid())
+            if (!KillSwitchPolicy.shouldKeepServiceAlive(protocolState.value, isBlocking, isServiceBound)) {
+                Log.w(TAG, "Stop service timeout, kill process")
+                Process.killProcess(Process.myPid())
+            }
         }
         stopSelf()
     }
@@ -297,13 +438,25 @@ open class AmneziaVpnService : VpnService() {
     private fun registerBroadcastReceivers() {
         Log.d(TAG, "Register broadcast receivers")
         controlReceiver = registerBroadcastReceiver(
-            arrayOf(ACTION_CONNECT, ACTION_DISCONNECT), ContextCompat.RECEIVER_NOT_EXPORTED
+            arrayOf(
+                ACTION_CONNECT,
+                ACTION_DISCONNECT,
+                ACTION_DISABLE_KILL_SWITCH,
+                ACTION_SET_KILL_SWITCH_CONFIG
+            ),
+            ContextCompat.RECEIVER_NOT_EXPORTED
         ) {
             it?.action?.let { action ->
                 Log.v(TAG, "Broadcast request received: $action")
                 when (action) {
                     ACTION_CONNECT -> connect()
                     ACTION_DISCONNECT -> disconnect()
+                    ACTION_DISABLE_KILL_SWITCH -> handleDisableKillSwitchBlock()
+                    ACTION_SET_KILL_SWITCH_CONFIG -> {
+                        val soft = it.getBooleanExtra(EXTRA_SOFT_KILL_SWITCH, killSwitchConfig.softEnabled)
+                        val strict = it.getBooleanExtra(EXTRA_STRICT_KILL_SWITCH, killSwitchConfig.strictEnabled)
+                        handleSetKillSwitchConfig(soft, strict)
+                    }
                     else -> Log.w(TAG, "Unknown action received: $action")
                 }
             }
@@ -365,42 +518,72 @@ open class AmneziaVpnService : VpnService() {
     private fun launchProtocolStateHandler() {
         mainScope.launch {
             // drop first default UNKNOWN state
-            protocolState.drop(1).collect { protocolState ->
-                Log.d(TAG, "Protocol state changed: $protocolState")
+            protocolState.drop(1).collect { state ->
+                Log.d(TAG, "Protocol state changed: $state (isBlocking=$isBlocking)")
 
-                serviceNotification.updateNotification(serverName, vpnProto?.label, protocolState)
+                if (state == DISCONNECTED &&
+                    !isUserInitiatedDisconnect &&
+                    !isRevoked &&
+                    !isDestroying &&
+                    !isBlocking &&
+                    KillSwitchPolicy.shouldBlockOnUnexpectedDrop(killSwitchConfig)
+                ) {
+                    establishBlackholeTun(KillSwitchPolicy.blockModeForDrop(killSwitchConfig))
+                }
+
+                updateNotificationNow(state)
 
                 clientMessengers.send {
                     ServiceEvent.STATUS_CHANGED.packToMessage {
-                        putStatus(protocolState)
+                        putStatus(state)
                     }
                 }
 
-                VpnStateStore.store { VpnState(protocolState, serverName, serverIndex, vpnProto) }
+                if (!isInternalHandoffRevoke) {
+                    val clearHandoff = state == CONNECTED
+                    val alwaysOn = isOsAlwaysOnCompat()
+                    val lockdown = isOsLockdownCompat()
+                    VpnStateStore.store { current ->
+                        current.copy(
+                            protocolState = state,
+                            serverName = serverName,
+                            serverIndex = serverIndex,
+                            vpnProto = vpnProto ?: current.vpnProto,
+                            isBlocking = isBlocking,
+                            isOsAlwaysOn = alwaysOn,
+                            isOsLockdown = lockdown,
+                            hasOsLockdownStatus = true,
+                            handoffTargetService = if (clearHandoff) null else current.handoffTargetService,
+                            softKillSwitchEnabled = killSwitchConfig.softEnabled,
+                            strictKillSwitchEnabled = killSwitchConfig.strictEnabled,
+                            killSwitchInitialized = true
+                        )
+                    }
+                }
 
-                when (protocolState) {
+                when (state) {
                     CONNECTED -> {
+                        serviceNotification.cancelKillSwitchRevokedAlert()
                         networkState.bindNetworkListener()
-                        // if (isActivityConnected) launchSendingStatistics()
                         launchTrafficStatsUpdate()
+                        broadcastOsLockdownStatus()
                     }
 
                     DISCONNECTED -> {
                         networkState.unbindNetworkListener()
                         stopTrafficStatsUpdateJob()
-                        // stopSendingStatistics()
-                        if (!isServiceBound) stopService()
+                        if (!KillSwitchPolicy.shouldKeepServiceAlive(state, isBlocking, isServiceBound)) {
+                            stopService()
+                        }
                     }
 
                     DISCONNECTING -> {
                         networkState.unbindNetworkListener()
                         stopTrafficStatsUpdateJob()
-                        // stopSendingStatistics()
                     }
 
                     RECONNECTING -> {
                         stopTrafficStatsUpdateJob()
-                        // stopSendingStatistics()
                     }
 
                     CONNECTING, UNKNOWN -> {}
@@ -433,7 +616,7 @@ open class AmneziaVpnService : VpnService() {
     @MainThread
     private fun enableNotification() {
         registerScreenStateBroadcastReceivers()
-        serviceNotification.updateNotification(serverName, vpnProto?.label, protocolState.value)
+        updateNotificationNow(protocolState.value)
         launchTrafficStatsUpdate()
     }
 
@@ -495,14 +678,22 @@ open class AmneziaVpnService : VpnService() {
         if (isConnected || protocolState.value == CONNECTING) return
 
         Log.d(TAG, "Start VPN connection")
+        cancelPendingStopService()
+        isUserInitiatedDisconnect = false
+        isRevoked = false
+        isInternalHandoffRevoke = false
+        serviceNotification.cancelKillSwitchRevokedAlert()
 
         val config = parseConfigToJson(vpnConfig)
         saveServerData(config)
+        activeConfigJson = config
         if (config == null) {
             onError("Invalid VPN config")
             protocolState.value = DISCONNECTED
             return
         }
+
+        updateKillSwitchConfigFromJson(config)
 
         try {
             vpnProto = VpnProto.get(config.getString("protocol"))
@@ -519,30 +710,57 @@ open class AmneziaVpnService : VpnService() {
             return
         }
 
+        if (KillSwitchPolicy.shouldBlockBeforeConnect(killSwitchConfig) && !isBlocking) {
+            establishBlackholeTun(KillSwitchPolicy.blockModeForDrop(killSwitchConfig))
+        }
+
         connectionJob = connectionScope.launch {
             disconnectionJob?.join()
             disconnectionJob = null
 
             vpnProto?.protocol?.let { protocol ->
-                protocol.initialize(applicationContext, protocolState, ::onError)
+                protocol.initialize(
+                    context = applicationContext,
+                    state = protocolState,
+                    onError = ::onError,
+                    establishTun = ::establishProtocolTun,
+                    onBeforeTeardown = ::onBeforeProtocolTeardown
+                )
                 protocol.startVpn(config, Builder(), ::protect)
             }
         }
     }
 
     @MainThread
-    private fun disconnect() {
-        if (isUnknown || isDisconnected || protocolState.value == DISCONNECTING) return
+    private fun disconnect(forceUnblock: Boolean = false) {
+        if (isUnknown || isDisconnected || protocolState.value == DISCONNECTING) {
+            if (forceUnblock && isBlocking) {
+                closeBlackholeTun()
+            }
+            return
+        }
 
-        Log.d(TAG, "Stop VPN connection")
-
+        Log.d(TAG, "Stop VPN connection (forceUnblock=$forceUnblock)")
+        isUserInitiatedDisconnect = true
         protocolState.value = DISCONNECTING
 
         disconnectionJob = connectionScope.launch {
             connectionJob?.cancelAndJoin()
             connectionJob = null
 
-            vpnProto?.protocol?.stopVpn()
+            val shouldBlockAfterDisconnect = !forceUnblock &&
+                !isRevoked &&
+                !isDestroying &&
+                KillSwitchPolicy.shouldBlockOnUserDisconnect(killSwitchConfig)
+
+            if (shouldBlockAfterDisconnect) {
+                // Zero-gap atomic swap: establish blackhole TUN BEFORE stopping protocol TUN.
+                establishBlackholeTun(KillSwitchPolicy.blockModeForUserDisconnect())
+                vpnProto?.protocol?.stopVpn()
+            } else {
+                vpnProto?.protocol?.stopVpn()
+                closeBlackholeTun()
+            }
 
             try {
                 withTimeout(DISCONNECT_TIMEOUT) {
@@ -551,7 +769,10 @@ open class AmneziaVpnService : VpnService() {
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.w(TAG, "Disconnect timeout")
-                stopService()
+                protocolState.value = DISCONNECTED
+                if (!KillSwitchPolicy.shouldKeepServiceAlive(DISCONNECTED, isBlocking, isServiceBound)) {
+                    stopService()
+                }
             }
         }
     }
@@ -566,6 +787,445 @@ open class AmneziaVpnService : VpnService() {
 
         connectionJob = connectionScope.launch {
             vpnProto?.protocol?.reconnectVpn(Builder(), ::protect)
+        }
+    }
+
+    /**
+     * Kill Switch management & atomic TUN handover
+     */
+    private fun isOsAlwaysOnCompat(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn
+
+    private fun isOsLockdownCompat(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isLockdownEnabled
+
+    private fun loadKillSwitchConfig(intent: Intent? = null) {
+        val storedState = runBlocking { VpnStateStore.getVpnState() }
+        val baseSoft = if (storedState.killSwitchInitialized) {
+            storedState.softKillSwitchEnabled
+        } else {
+            Prefs.load(PREFS_KILL_SWITCH_ENABLED)
+        }
+        val baseStrict = if (storedState.killSwitchInitialized) {
+            storedState.strictKillSwitchEnabled
+        } else {
+            Prefs.load(PREFS_STRICT_KILL_SWITCH_ENABLED)
+        }
+        val soft = if (intent?.hasExtra(EXTRA_SOFT_KILL_SWITCH) == true) {
+            intent.getBooleanExtra(EXTRA_SOFT_KILL_SWITCH, baseSoft)
+        } else {
+            baseSoft
+        }
+        val strict = if (intent?.hasExtra(EXTRA_STRICT_KILL_SWITCH) == true) {
+            intent.getBooleanExtra(EXTRA_STRICT_KILL_SWITCH, baseStrict)
+        } else {
+            baseStrict
+        }
+        killSwitchConfig = KillSwitchConfig(softEnabled = soft, strictEnabled = strict)
+        if (intent?.hasExtra(EXTRA_SOFT_KILL_SWITCH) == true ||
+            intent?.hasExtra(EXTRA_STRICT_KILL_SWITCH) == true
+        ) {
+            saveKillSwitchConfigPrefs(killSwitchConfig)
+        }
+    }
+
+    private fun updateKillSwitchConfigFromJson(config: JSONObject) {
+        if (!config.has("killSwitchOption") && !config.has("strictKillSwitchOption")) return
+        val soft = readConfigBoolean(config, "killSwitchOption", killSwitchConfig.softEnabled)
+        val strict = readConfigBoolean(config, "strictKillSwitchOption", killSwitchConfig.strictEnabled)
+        killSwitchConfig = KillSwitchConfig(softEnabled = soft, strictEnabled = strict)
+        saveKillSwitchConfigPrefs(killSwitchConfig)
+    }
+
+    private fun readConfigBoolean(config: JSONObject, key: String, fallback: Boolean): Boolean {
+        if (!config.has(key)) return fallback
+        return when (val raw = config.opt(key)) {
+            is Boolean -> raw
+            is String -> raw.equals("true", ignoreCase = true)
+            is Number -> raw.toInt() != 0
+            else -> fallback
+        }
+    }
+
+    private fun saveKillSwitchConfigPrefs(config: KillSwitchConfig) {
+        Prefs.save(PREFS_KILL_SWITCH_ENABLED, config.softEnabled)
+        Prefs.save(PREFS_STRICT_KILL_SWITCH_ENABLED, config.strictEnabled)
+        Prefs.save(PREFS_KILL_SWITCH_INITIALIZED, true)
+    }
+
+    @MainThread
+    private fun handleSetKillSwitchConfig(softEnabled: Boolean, strictEnabled: Boolean) {
+        val previous = killSwitchConfig
+        val updated = KillSwitchConfig(softEnabled = softEnabled, strictEnabled = strictEnabled)
+        killSwitchConfig = updated
+        saveKillSwitchConfigPrefs(updated)
+
+        val shouldBlock = KillSwitchPolicy.shouldBlockAfterConfigChange(
+            previous = previous,
+            updated = updated,
+            protocolState = protocolState.value,
+            isCurrentlyBlocking = isBlocking
+        )
+
+        if (shouldBlock) {
+            cancelPendingStopService()
+            val mode = if (updated.strictEnabled) BlockMode.STRICT else BlockMode.SOFT
+            val established = establishBlackholeTun(mode)
+            if (established) {
+                serviceNotification.cancelKillSwitchRevokedAlert()
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    serviceNotification.buildNotification(
+                        serverName,
+                        vpnProto?.label,
+                        protocolState.value,
+                        isBlocking = true,
+                        hasSavedConfig = hasSavedConfig
+                    ),
+                    foregroundServiceTypeCompat
+                )
+            } else if (updated.strictEnabled) {
+                Log.w(TAG, "Failed to establish Strict Kill Switch blackhole TUN; reverting strictEnabled to false")
+                killSwitchConfig = updated.copy(strictEnabled = false)
+                saveKillSwitchConfigPrefs(killSwitchConfig)
+            }
+        } else {
+            closeBlackholeTun()
+            if (!KillSwitchPolicy.shouldKeepServiceAlive(protocolState.value, isBlocking, isServiceBound)) {
+                stopService()
+            }
+        }
+
+        notifyKillSwitchStateChanged()
+    }
+
+    @MainThread
+    private fun handleDisableKillSwitchBlock() {
+        Log.i(TAG, "Disabling Kill Switch traffic block")
+        val updated = killSwitchConfig.copy(strictEnabled = false)
+        killSwitchConfig = updated
+        saveKillSwitchConfigPrefs(updated)
+        closeBlackholeTun()
+        notifyKillSwitchStateChanged()
+        if (!KillSwitchPolicy.shouldKeepServiceAlive(protocolState.value, isBlocking, isServiceBound)) {
+            stopService()
+        }
+    }
+
+    @MainThread
+    private suspend fun handleRevoke() {
+        val currentStoreState = VpnStateStore.getVpnState()
+        val handoffTarget = currentStoreState.handoffTargetService
+        val isInternalHandoff = handoffTarget != null && handoffTarget != this::class.java.name
+        val wasProtected = (isConnected || protocolState.value == CONNECTING || protocolState.value == RECONNECTING || isBlocking) &&
+            killSwitchConfig.effectiveSoftEnabled
+
+        Log.w(TAG, "VPN revoked (isInternalHandoff=$isInternalHandoff, wasProtected=$wasProtected)")
+        isRevoked = true
+        isInternalHandoffRevoke = isInternalHandoff
+        closeBlackholeTun()
+
+        if (!isUnknown && !isDisconnected && protocolState.value != DISCONNECTING) {
+            disconnect(forceUnblock = true)
+        } else {
+            protocolState.value = DISCONNECTED
+        }
+
+        if (isInternalHandoff) {
+            // Consume handoff marker once handled so stale values cannot mask future external revokes.
+            VpnStateStore.store { current ->
+                if (current.handoffTargetService == handoffTarget) {
+                    current.copy(handoffTargetService = null)
+                } else {
+                    current
+                }
+            }
+        } else {
+            VpnStateStore.store { current ->
+                current.copy(
+                    protocolState = DISCONNECTED,
+                    isBlocking = false,
+                    handoffTargetService = null
+                )
+            }
+            if (wasProtected) {
+                clientMessengers.send(ServiceEvent.KILL_SWITCH_REVOKED)
+                serviceNotification.showKillSwitchRevokedAlert()
+            }
+        }
+
+        if (!isServiceBound) {
+            stopService()
+        }
+    }
+
+    private fun establishProtocolTun(vpnBuilder: Builder): ParcelFileDescriptor? {
+        var closedBlocking = false
+        val newFd = synchronized(tunLock) {
+            val establishedFd = vpnBuilder.establish()
+            if (establishedFd != null) {
+                val oldBlocking = blockingTunFd
+                blockingTunFd = null
+                closeFdQuietly(oldBlocking)
+                if (oldBlocking != null) {
+                    closedBlocking = true
+                    Log.d(TAG, "Atomic swap complete: closed blackhole TUN after protocol TUN establish")
+                }
+            }
+            establishedFd
+        }
+        if (closedBlocking) {
+            notifyKillSwitchStateChanged()
+        }
+        return newFd
+    }
+
+    private fun onBeforeProtocolTeardown() {
+        if (isRevoked || isDestroying) return
+        if (isUserInitiatedDisconnect) {
+            if (KillSwitchPolicy.shouldBlockOnUserDisconnect(killSwitchConfig)) {
+                establishBlackholeTun(KillSwitchPolicy.blockModeForUserDisconnect())
+            }
+        } else if (KillSwitchPolicy.shouldBlockOnUnexpectedDrop(killSwitchConfig)) {
+            establishBlackholeTun(KillSwitchPolicy.blockModeForDrop(killSwitchConfig))
+        }
+    }
+
+    private fun establishBlackholeTun(mode: BlockMode): Boolean {
+        val established = synchronized(tunLock) {
+            if (prepare(applicationContext) != null) {
+                Log.w(TAG, "Cannot establish blackhole TUN: VPN permission not granted")
+                return@synchronized false
+            }
+
+            val splitInput = if (mode == BlockMode.SOFT) {
+                extractSplitTunnelInput(activeConfigJson ?: parseConfigToJson(Prefs.load(PREFS_CONFIG_KEY)))
+            } else {
+                BlackholeSplitTunnelInput()
+            }
+
+            val plan = KillSwitchPolicy.buildBlackholeTunPlan(
+                mode = mode,
+                splitTunnel = splitInput,
+                selfPackageName = applicationContext.packageName,
+                isOsLockdown = isOsLockdownCompat(),
+                sdkInt = Build.VERSION.SDK_INT,
+                isSamsung = Build.BRAND == "samsung"
+            )
+
+            val builder = Builder()
+            applyBlackholePlan(builder, plan)
+
+            val newFd = try {
+                builder.establish()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to establish blackhole TUN: $e")
+                null
+            }
+            if (newFd == null) {
+                Log.w(TAG, "Blackhole Builder.establish() returned null")
+                return@synchronized false
+            }
+
+            val oldFd = blockingTunFd
+            blockingTunFd = newFd
+            closeFdQuietly(oldFd)
+            Log.i(TAG, "Blackhole TUN established (mode=$mode)")
+            true
+        }
+
+        if (established) {
+            notifyKillSwitchStateChanged()
+        }
+        return established
+    }
+
+    private fun closeBlackholeTun() {
+        val closed = synchronized(tunLock) {
+            val oldFd = blockingTunFd
+            blockingTunFd = null
+            if (oldFd != null) {
+                closeFdQuietly(oldFd)
+                true
+            } else {
+                false
+            }
+        }
+        if (closed) {
+            Log.i(TAG, "Blackhole TUN closed")
+            notifyKillSwitchStateChanged()
+        }
+    }
+
+    private fun applyBlackholePlan(builder: Builder, plan: BlackholeTunPlan) {
+        builder.setSession(VPN_SESSION_NAME)
+        builder.addAddress(plan.ipv4Address.address, plan.ipv4Address.mask)
+        builder.addAddress(plan.ipv6Address.address, plan.ipv6Address.mask)
+        builder.addDnsServer(plan.dnsServer)
+        if (plan.addSamsungDnsRoute) {
+            builder.addRoute(plan.dnsServer, 32)
+        }
+
+        for (route in plan.routes) {
+            if (route.include) {
+                builder.addRoute(route.network.address, route.network.mask)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                excludeRouteCompat(builder, route.network)
+            }
+        }
+
+        for (pkg in plan.allowedApplications) {
+            try {
+                builder.addAllowedApplication(pkg)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to addAllowedApplication($pkg) on blackhole TUN: ${e.message}")
+            }
+        }
+        for (pkg in plan.disallowedApplications) {
+            try {
+                builder.addDisallowedApplication(pkg)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to addDisallowedApplication($pkg) on blackhole TUN: ${e.message}")
+            }
+        }
+
+        builder.setMtu(plan.mtu)
+        builder.setBlocking(false)
+        builder.setUnderlyingNetworks(null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(false)
+        }
+        // Intentionally do NOT call allowBypass() so apps cannot escape via bindProcessToNetwork().
+    }
+
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    private fun excludeRouteCompat(builder: Builder, network: InetNetwork) {
+        builder.excludeRoute(IpPrefix(network.address, network.mask))
+    }
+
+    private fun extractSplitTunnelInput(config: JSONObject?): BlackholeSplitTunnelInput {
+        if (config == null) return BlackholeSplitTunnelInput()
+        val siteMode = SplitTunnelMode.fromInt(config.optInt("splitTunnelType", 0))
+        val sites = mutableListOf<InetNetwork>()
+        if (siteMode != SplitTunnelMode.DISABLE) {
+            val arr = config.optJSONArray("splitTunnelSites")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    try {
+                        sites += InetNetwork.parse(arr.getString(i))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Skipping invalid splitTunnelSite: ${e.message}")
+                    }
+                }
+            }
+        }
+        val appMode = SplitTunnelMode.fromInt(config.optInt("appSplitTunnelType", 0))
+        val apps = mutableListOf<String>()
+        if (appMode != SplitTunnelMode.DISABLE) {
+            val arr = config.optJSONArray("splitTunnelApps")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i)?.takeIf { it.isNotBlank() }?.let { apps += it }
+                }
+            }
+        }
+        return BlackholeSplitTunnelInput(
+            siteMode = siteMode,
+            sites = sites,
+            appMode = appMode,
+            apps = apps
+        )
+    }
+
+    private fun closeFdQuietly(pfd: ParcelFileDescriptor?) {
+        if (pfd == null) return
+        try {
+            pfd.close()
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed to close TUN fd: ${e.message}")
+        }
+    }
+
+    private fun updateNotificationNow(state: org.amnezia.vpn.protocol.ProtocolState) {
+        serviceNotification.updateNotification(
+            serverName,
+            vpnProto?.label,
+            state,
+            isBlocking,
+            hasSavedConfig
+        )
+    }
+
+    private fun notifyKillSwitchStateChanged() {
+        if (isDestroying || isInternalHandoffRevoke) return
+        mainScope.launch {
+            val blocking = isBlocking
+            val cfg = killSwitchConfig
+            updateNotificationNow(protocolState.value)
+            clientMessengers.send {
+                ServiceEvent.KILL_SWITCH_STATE_CHANGED.packToMessage {
+                    putBoolean(MSG_IS_BLOCKING, blocking)
+                    putBoolean(MSG_KILL_SWITCH_ENABLED, cfg.softEnabled)
+                    putBoolean(MSG_STRICT_KILL_SWITCH_ENABLED, cfg.strictEnabled)
+                }
+            }
+            VpnStateStore.store { current ->
+                current.copy(
+                    isBlocking = blocking,
+                    softKillSwitchEnabled = cfg.softEnabled,
+                    strictKillSwitchEnabled = cfg.strictEnabled,
+                    killSwitchInitialized = true
+                )
+            }
+        }
+    }
+
+    private fun sendKillSwitchStateTo(clientMessenger: IpcMessenger) {
+        val blocking = isBlocking
+        val cfg = killSwitchConfig
+        clientMessenger.send {
+            ServiceEvent.KILL_SWITCH_STATE_CHANGED.packToMessage {
+                putBoolean(MSG_IS_BLOCKING, blocking)
+                putBoolean(MSG_KILL_SWITCH_ENABLED, cfg.softEnabled)
+                putBoolean(MSG_STRICT_KILL_SWITCH_ENABLED, cfg.strictEnabled)
+            }
+        }
+    }
+
+    private fun sendOsLockdownStatusTo(clientMessenger: IpcMessenger) {
+        val alwaysOn = isOsAlwaysOnCompat()
+        val lockdown = isOsLockdownCompat()
+        clientMessenger.send {
+            ServiceEvent.OS_LOCKDOWN_STATUS.packToMessage {
+                putBoolean(MSG_IS_ALWAYS_ON, alwaysOn)
+                putBoolean(MSG_IS_LOCKDOWN, lockdown)
+            }
+        }
+    }
+
+    private fun broadcastOsLockdownStatus() {
+        val alwaysOn = isOsAlwaysOnCompat()
+        val lockdown = isOsLockdownCompat()
+        clientMessengers.send {
+            ServiceEvent.OS_LOCKDOWN_STATUS.packToMessage {
+                putBoolean(MSG_IS_ALWAYS_ON, alwaysOn)
+                putBoolean(MSG_IS_LOCKDOWN, lockdown)
+            }
+        }
+    }
+
+    private fun persistOsLockdownStatus() {
+        val alwaysOn = isOsAlwaysOnCompat()
+        val lockdown = isOsLockdownCompat()
+        mainScope.launch {
+            VpnStateStore.store { current ->
+                current.copy(
+                    isOsAlwaysOn = alwaysOn,
+                    isOsLockdown = lockdown,
+                    hasOsLockdownStatus = true
+                )
+            }
         }
     }
 

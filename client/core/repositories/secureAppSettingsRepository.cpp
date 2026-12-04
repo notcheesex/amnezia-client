@@ -335,7 +335,11 @@ void SecureAppSettingsRepository::writeGatewayProxyUrls(const QString &cacheKey,
 
 bool SecureAppSettingsRepository::isKillSwitchEnabled() const
 {
+#ifdef Q_OS_ANDROID
+    return value("Conf/killSwitchEnabled", false).toBool();
+#else
     return value("Conf/killSwitchEnabled", true).toBool();
+#endif
 }
 
 void SecureAppSettingsRepository::setKillSwitchEnabled(bool enabled)

@@ -23,7 +23,10 @@ enum class ServiceEvent : IpcMessage {
     STATUS_CHANGED,
     STATUS,
     STATISTICS_UPDATE,
-    ERROR
+    ERROR,
+    KILL_SWITCH_STATE_CHANGED,
+    OS_LOCKDOWN_STATUS,
+    KILL_SWITCH_REVOKED
 }
 
 enum class Action : IpcMessage {
@@ -33,7 +36,10 @@ enum class Action : IpcMessage {
     DISCONNECT,
     REQUEST_STATUS,
     NOTIFICATION_PERMISSION_GRANTED,
-    SET_SAVE_LOGS
+    SET_SAVE_LOGS,
+    SET_KILL_SWITCH_CONFIG,
+    DISABLE_KILL_SWITCH_BLOCK,
+    REQUEST_OS_LOCKDOWN_STATUS
 }
 
 fun <T> T.packToMessage(): Message

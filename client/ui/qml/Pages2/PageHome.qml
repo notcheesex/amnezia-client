@@ -141,6 +141,59 @@ PageType {
                 }
             }
 
+            Rectangle {
+                id: killSwitchBlockingBanner
+
+                Layout.fillWidth: true
+                Layout.leftMargin: 16
+                Layout.rightMargin: 16
+                Layout.topMargin: 8
+
+                visible: Qt.platform.os === "android" && !ConnectionController.isConnected && SettingsController.isKillSwitchBlocking
+                implicitHeight: killSwitchBlockingRow.implicitHeight + 20
+
+                radius: 16
+                color: Qt.alpha(AmneziaStyle.color.statusDestructive, 0.14)
+                border.width: 1
+                border.color: AmneziaStyle.color.statusDestructive
+
+                RowLayout {
+                    id: killSwitchBlockingRow
+
+                    anchors.fill: parent
+                    anchors.margins: 10
+
+                    spacing: 12
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        BodyTextType {
+                            Layout.fillWidth: true
+                            text: qsTr("Traffic blocked by KillSwitch")
+                            color: AmneziaStyle.color.statusDestructive
+                        }
+
+                        SmallTextType {
+                            Layout.fillWidth: true
+                            text: qsTr("Reconnect VPN or unblock to restore internet")
+                            color: AmneziaStyle.color.textSecondary
+                        }
+                    }
+
+                    ButtonType {
+                        variant: ButtonType.Destructive
+                        size: ButtonType.Small
+                        text: qsTr("Unblock")
+
+                        onClicked: {
+                            SettingsController.disableKillSwitchBlock()
+                        }
+                    }
+                }
+            }
+
             Item {
                 id: connectButtonArea
 

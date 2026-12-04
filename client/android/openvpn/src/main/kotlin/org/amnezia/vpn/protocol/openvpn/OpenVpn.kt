@@ -54,7 +54,8 @@ open class OpenVpn : Protocol() {
             getLocalNetworks = { ipv6 -> getLocalNetworks(context, ipv6) },
             establish = makeEstablish(vpnBuilder),
             protect = protect,
-            onError = onError
+            onError = onError,
+            onTunTeardown = { _ -> onBeforeTeardown() }
         )
 
         try {
@@ -112,7 +113,7 @@ open class OpenVpn : Protocol() {
         val openVpnConfig = configBuilder.build()
         buildVpnInterface(openVpnConfig, vpnBuilder)
 
-        vpnBuilder.establish().use { tunFd ->
+        establishTun(vpnBuilder).use { tunFd ->
             if (tunFd == null) {
                 throw VpnStartException("Create VPN interface: permission not granted or revoked")
             }

@@ -157,6 +157,7 @@
             android:process=":amneziaAwgService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="systemExempted"
+            android:stopWithTask="false"
             android:exported="false"
             tools:ignore="ForegroundServicePermission">
 
@@ -170,6 +171,7 @@
             android:process=":amneziaOpenVpnService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="systemExempted"
+            android:stopWithTask="false"
             android:exported="false"
             tools:ignore="ForegroundServicePermission">
 
@@ -183,6 +185,7 @@
             android:process=":amneziaXrayService"
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:foregroundServiceType="systemExempted"
+            android:stopWithTask="false"
             android:exported="false"
             tools:ignore="ForegroundServicePermission">
 

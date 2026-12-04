@@ -69,6 +69,16 @@ void VpnConnection::onKillSwitchModeChanged(bool enabled)
         else
             qWarning() << "VpnConnection::onKillSwitchModeChanged: Failed to execute remote refreshKillSwitch call";
     });
+#elif defined(Q_OS_ANDROID)
+    if (!m_appSettingsRepository) {
+        qCritical() << "VpnConnection::onKillSwitchModeChanged: repositories not initialized";
+        return;
+    }
+    const bool softEnabled = m_appSettingsRepository->isKillSwitchEnabled();
+    const bool strictEnabled = softEnabled && enabled;
+    AndroidController::instance()->setKillSwitchConfig(softEnabled, strictEnabled);
+#else
+    Q_UNUSED(enabled);
 #endif
 }
 
@@ -346,6 +356,8 @@ void VpnConnection::connectToVpn(const QString &serverId, DockerContainer contai
         m_vpnProtocol.reset();
     }
     appendKillSwitchConfig();
+#elif defined(Q_OS_ANDROID)
+    appendKillSwitchConfig();
 #endif
 
     appendSplitTunnelingConfig();
@@ -398,8 +410,17 @@ void VpnConnection::appendKillSwitchConfig()
         return;
     }
 
-    m_vpnConfiguration.insert(configKey::killSwitchOption, QVariant(m_appSettingsRepository->isKillSwitchEnabled()).toString());
+    const bool softEnabled = m_appSettingsRepository->isKillSwitchEnabled();
+    const bool strictEnabled = softEnabled && m_appSettingsRepository->isStrictKillSwitchEnabled();
+
+#ifdef Q_OS_ANDROID
+    m_vpnConfiguration.insert(configKey::killSwitchOption, softEnabled);
+    m_vpnConfiguration.insert(configKey::strictKillSwitchOption, strictEnabled);
+#else
+    Q_UNUSED(strictEnabled);
+    m_vpnConfiguration.insert(configKey::killSwitchOption, QVariant(softEnabled).toString());
     m_vpnConfiguration.insert(configKey::allowedDnsServers, QVariant(m_appSettingsRepository->getAllowedDnsServers()).toJsonValue());
+#endif
 }
 
 void VpnConnection::appendSplitTunnelingConfig()

@@ -151,7 +151,7 @@ class Xray : Protocol() {
             }
         }
 
-        vpnBuilder.establish().use { tunFd ->
+        establishTun(vpnBuilder).use { tunFd ->
             if (tunFd == null) {
                 throw VpnStartException("Create VPN interface: permission not granted or revoked")
             }
@@ -169,10 +169,12 @@ class Xray : Protocol() {
             try {
                 configPath.writeText(configJson)
             } catch (e: IOException) {
+                onBeforeTeardown()
                 LibXray.stopTun2Socks()
                 throw VpnStartException("Failed to write xray config: ${e.message}")
             }
             LibXray.runXray(geoDir, configPath.absolutePath, config.maxMemory).isNotNullOrBlank { err ->
+                onBeforeTeardown()
                 LibXray.stopTun2Socks()
                 throw VpnStartException("Failed to start xray: $err")
             }

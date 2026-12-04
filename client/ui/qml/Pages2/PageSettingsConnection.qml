@@ -120,7 +120,7 @@ PageType {
 
                     Layout.fillWidth: true
 
-                    visible: !GC.isMobile()
+                    visible: GC.isDesktop() || Qt.platform.os === "android"
 
                     text: qsTr("KillSwitch")
                     subtitle: qsTr("Blocks network connections without VPN")

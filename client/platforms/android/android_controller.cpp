@@ -104,7 +104,11 @@ bool AndroidController::initialize()
         {"onImeInsetsChanged", "(I)V", reinterpret_cast<void *>(onImeInsetsChanged)},
         {"onSystemBarsInsetsChanged", "(II)V", reinterpret_cast<void *>(onSystemBarsInsetsChanged)},
         {"onActivityPaused", "()V", reinterpret_cast<void *>(onActivityPaused)},
-        {"onActivityResumed", "()V", reinterpret_cast<void *>(onActivityResumed)}
+        {"onActivityResumed", "()V", reinterpret_cast<void *>(onActivityResumed)},
+        {"onKillSwitchStateChanged", "(ZZZ)V", reinterpret_cast<void *>(onKillSwitchStateChanged)},
+        {"onOsLockdownStatusChanged", "(ZZ)V", reinterpret_cast<void *>(onOsLockdownStatusChanged)},
+        {"onKillSwitchRevoked", "()V", reinterpret_cast<void *>(onKillSwitchRevoked)},
+        {"onKillSwitchPermissionDenied", "()V", reinterpret_cast<void *>(onKillSwitchPermissionDenied)}
     };
 
     QJniEnvironment env;
@@ -153,6 +157,28 @@ void AndroidController::stop()
 void AndroidController::resetLastServer(int serverIndex)
 {
     callActivityMethod("resetLastServer", "(I)V", serverIndex);
+}
+
+void AndroidController::setKillSwitchConfig(bool softEnabled, bool strictEnabled)
+{
+    callActivityMethod("setKillSwitchConfig", "(ZZ)V",
+                       static_cast<jboolean>(softEnabled),
+                       static_cast<jboolean>(strictEnabled));
+}
+
+void AndroidController::disableKillSwitchBlock()
+{
+    callActivityMethod("disableKillSwitchBlock", "()V");
+}
+
+void AndroidController::openVpnSettings()
+{
+    callActivityMethod("openVpnSettings", "()V");
+}
+
+void AndroidController::requestOsLockdownStatus()
+{
+    callActivityMethod("requestOsLockdownStatus", "()V");
 }
 
 void AndroidController::saveFile(const QString &fileName, const QString &data)
@@ -703,6 +729,52 @@ void AndroidController::onActivityResumed(JNIEnv *env, jobject thiz)
     Q_UNUSED(thiz);
 
     emit AndroidController::instance()->activityResumed();
+}
+
+// static
+void AndroidController::onKillSwitchStateChanged(JNIEnv *env, jobject thiz, jboolean isBlocking, jboolean softEnabled, jboolean strictEnabled)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(thiz);
+
+    qDebug() << "Android event: kill switch state changed: isBlocking =" << static_cast<bool>(isBlocking)
+             << "soft =" << static_cast<bool>(softEnabled)
+             << "strict =" << static_cast<bool>(strictEnabled);
+    emit AndroidController::instance()->killSwitchStateChanged(isBlocking != JNI_FALSE,
+                                                               softEnabled != JNI_FALSE,
+                                                               strictEnabled != JNI_FALSE);
+}
+
+// static
+void AndroidController::onOsLockdownStatusChanged(JNIEnv *env, jobject thiz, jboolean isAlwaysOn, jboolean isLockdown)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(thiz);
+
+    qDebug() << "Android event: OS lockdown status changed: isAlwaysOn =" << static_cast<bool>(isAlwaysOn)
+             << "isLockdown =" << static_cast<bool>(isLockdown);
+    emit AndroidController::instance()->osLockdownStatusChanged(isAlwaysOn != JNI_FALSE,
+                                                                isLockdown != JNI_FALSE);
+}
+
+// static
+void AndroidController::onKillSwitchRevoked(JNIEnv *env, jobject thiz)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(thiz);
+
+    qWarning() << "Android event: kill switch revoked";
+    emit AndroidController::instance()->killSwitchRevoked();
+}
+
+// static
+void AndroidController::onKillSwitchPermissionDenied(JNIEnv *env, jobject thiz)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(thiz);
+
+    qWarning() << "Android event: kill switch VPN permission denied";
+    emit AndroidController::instance()->killSwitchPermissionDenied();
 }
 
 

@@ -25,4 +25,15 @@
     <string name="openNotificationSettings">Open notification settings</string>
 
     <string name="tvNoFileBrowser">Please install a file management utility to browse files</string>
+
+    <string name="alertNotificationChannelName">Kill Switch alerts</string>
+    <string name="alertNotificationChannelDescription">Alerts when Kill Switch protection is interrupted</string>
+    <string name="killSwitchNotificationTitle">AmneziaVPN — Kill Switch</string>
+    <string name="killSwitchTrafficBlocked">Internet traffic is blocked</string>
+    <string name="killSwitchReconnecting">Reconnecting — traffic blocked</string>
+    <string name="killSwitchReconnect">Reconnect</string>
+    <string name="killSwitchUnblock">Unblock</string>
+    <string name="killSwitchTileBlocked">Blocked</string>
+    <string name="killSwitchRevokedTitle">Kill Switch protection stopped</string>
+    <string name="killSwitchRevokedMessage">VPN was disconnected by Android or another app. Internet traffic is no longer blocked.</string>
 </resources>

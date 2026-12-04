@@ -29,7 +29,15 @@ data class VpnState(
     val protocolState: ProtocolState,
     val serverName: String? = null,
     val serverIndex: Int = -1,
-    val vpnProto: VpnProto? = null
+    val vpnProto: VpnProto? = null,
+    val isBlocking: Boolean = false,
+    val isOsAlwaysOn: Boolean = false,
+    val isOsLockdown: Boolean = false,
+    val hasOsLockdownStatus: Boolean = false,
+    val handoffTargetService: String? = null,
+    val softKillSwitchEnabled: Boolean = false,
+    val strictKillSwitchEnabled: Boolean = false,
+    val killSwitchInitialized: Boolean = false
 ) {
     companion object {
         val defaultState: VpnState = VpnState(DISCONNECTED)

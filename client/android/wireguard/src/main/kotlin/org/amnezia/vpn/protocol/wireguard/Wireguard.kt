@@ -167,7 +167,7 @@ open class Wireguard : Protocol() {
 
         buildVpnInterface(config, vpnBuilder)
 
-        vpnBuilder.establish().use { tunFd ->
+        establishTun(vpnBuilder).use { tunFd ->
             if (stopExistingVpn && tunnelHandle != -1) {
                 turnOffVpn()
             }
@@ -184,6 +184,7 @@ open class Wireguard : Protocol() {
         }
 
         if (!protect(GoBackend.awgGetSocketV4(tunnelHandle)) || !protect(GoBackend.awgGetSocketV6(tunnelHandle))) {
+            onBeforeTeardown()
             GoBackend.awgTurnOff(tunnelHandle)
             tunnelHandle = -1
             throw VpnStartException("Protect VPN interface: permission not granted or revoked")

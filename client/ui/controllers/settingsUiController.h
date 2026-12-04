@@ -23,6 +23,10 @@ public:
     Q_PROPERTY(bool isNotificationPermissionGranted READ isNotificationPermissionGranted NOTIFY onNotificationStateChanged)
     Q_PROPERTY(bool isKillSwitchEnabled READ isKillSwitchEnabled WRITE toggleKillSwitch NOTIFY killSwitchEnabledChanged)
     Q_PROPERTY(bool strictKillSwitchEnabled READ isStrictKillSwitchEnabled WRITE toggleStrictKillSwitch NOTIFY strictKillSwitchEnabledChanged)
+    Q_PROPERTY(bool isKillSwitchBlocking READ isKillSwitchBlocking NOTIFY isKillSwitchBlockingChanged)
+    Q_PROPERTY(bool isOsAlwaysOnVpnEnabled READ isOsAlwaysOnVpnEnabled NOTIFY osLockdownStatusChanged)
+    Q_PROPERTY(bool isOsLockdownEnabled READ isOsLockdownEnabled NOTIFY osLockdownStatusChanged)
+    Q_PROPERTY(bool hasOsLockdownStatus READ hasOsLockdownStatus NOTIFY osLockdownStatusChanged)
 
     Q_PROPERTY(bool isDevModeEnabled READ isDevModeEnabled NOTIFY devModeEnabled)
     Q_PROPERTY(QString devGatewayEndpoint READ getDevGatewayEndpoint NOTIFY devGatewayConfigChanged)
@@ -84,6 +88,14 @@ public slots:
     bool isStrictKillSwitchEnabled();
     void toggleStrictKillSwitch(bool enable);
 
+    bool isKillSwitchBlocking() const;
+    bool isOsAlwaysOnVpnEnabled() const;
+    bool isOsLockdownEnabled() const;
+    bool hasOsLockdownStatus() const;
+    void disableKillSwitchBlock();
+    void openVpnSettings();
+    void requestOsLockdownStatus();
+
     bool isNotificationPermissionGranted();
     void requestNotificationPermission();
 
@@ -110,6 +122,11 @@ signals:
     void loggingStateChanged();
     void killSwitchEnabledChanged();
     void strictKillSwitchEnabledChanged(bool enabled);
+    void killSwitchConfigChangedByUser(bool softEnabled, bool strictEnabled);
+    void isKillSwitchBlockingChanged();
+    void osLockdownStatusChanged();
+    void killSwitchRevoked();
+    void killSwitchPermissionDenied();
 
     void restoreBackupFinished();
     void changeSettingsFinished(const QString &finishedMessage);
@@ -142,6 +159,11 @@ signals:
 private:
     SettingsController* m_settingsController;
     ServersController* m_serversController;
+
+    bool m_isKillSwitchBlocking = false;
+    bool m_isOsAlwaysOnVpnEnabled = false;
+    bool m_isOsLockdownEnabled = false;
+    bool m_hasOsLockdownStatus = false;
 };
 
 #endif

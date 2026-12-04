@@ -33,6 +33,10 @@ public:
     ErrorCode start(const QJsonObject &vpnConfig);
     void stop();
     void resetLastServer(int serverIndex);
+    void setKillSwitchConfig(bool softEnabled, bool strictEnabled);
+    void disableKillSwitchBlock();
+    void openVpnSettings();
+    void requestOsLockdownStatus();
     void saveFile(const QString &fileName, const QString &data);
     bool saveFile(const QString &fileName, const QByteArray &data, const QString &mime, bool *cancelled = nullptr);
     void shareFile(const QString &path, const QString &mime);
@@ -89,6 +93,10 @@ signals:
     void systemBarsInsetsChanged(int navBarHeightDp, int statusBarHeightDp);
     void activityPaused();
     void activityResumed();
+    void killSwitchStateChanged(bool isBlocking, bool softEnabled, bool strictEnabled);
+    void osLockdownStatusChanged(bool isAlwaysOn, bool isLockdown);
+    void killSwitchRevoked();
+    void killSwitchPermissionDenied();
 
 private:
     bool isWaitingStatus = true;
@@ -124,6 +132,10 @@ private:
     static void onSystemBarsInsetsChanged(JNIEnv *env, jobject thiz, jint navBarHeightDp, jint statusBarHeightDp);
     static void onActivityPaused(JNIEnv *env, jobject thiz);
     static void onActivityResumed(JNIEnv *env, jobject thiz);
+    static void onKillSwitchStateChanged(JNIEnv *env, jobject thiz, jboolean isBlocking, jboolean softEnabled, jboolean strictEnabled);
+    static void onOsLockdownStatusChanged(JNIEnv *env, jobject thiz, jboolean isAlwaysOn, jboolean isLockdown);
+    static void onKillSwitchRevoked(JNIEnv *env, jobject thiz);
+    static void onKillSwitchPermissionDenied(JNIEnv *env, jobject thiz);
 
     template <typename Ret, typename ...Args>
     static auto callActivityMethod(const char *methodName, const char *signature, Args &&...args);

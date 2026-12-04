@@ -111,6 +111,14 @@ Window  {
         function onChangeSettingsFinished(finishedMessage) {
             PageController.showNotificationMessage(finishedMessage)
         }
+
+        function onKillSwitchRevoked() {
+            PageController.showErrorMessage(qsTr("KillSwitch protection was stopped because VPN permission was revoked"))
+        }
+
+        function onKillSwitchPermissionDenied() {
+            PageController.showErrorMessage(qsTr("VPN permission is required to enable Strict KillSwitch"))
+        }
     }
 
     PageStart {

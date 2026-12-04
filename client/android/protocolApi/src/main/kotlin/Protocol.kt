@@ -5,6 +5,7 @@ import android.net.IpPrefix
 import android.net.VpnService
 import android.net.VpnService.Builder
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,12 +27,24 @@ abstract class Protocol {
     protected lateinit var context: Context
     protected lateinit var state: MutableStateFlow<ProtocolState>
     protected lateinit var onError: (String) -> Unit
+    protected var establishTun: (Builder) -> ParcelFileDescriptor? = { it.establish() }
+        private set
+    protected var onBeforeTeardown: () -> Unit = {}
+        private set
     protected var isInitialized: Boolean = false
 
-    fun initialize(context: Context, state: MutableStateFlow<ProtocolState>, onError: (String) -> Unit) {
+    fun initialize(
+        context: Context,
+        state: MutableStateFlow<ProtocolState>,
+        onError: (String) -> Unit,
+        establishTun: (Builder) -> ParcelFileDescriptor? = { it.establish() },
+        onBeforeTeardown: () -> Unit = {}
+    ) {
         this.context = context
         this.state = state
         this.onError = onError
+        this.establishTun = establishTun
+        this.onBeforeTeardown = onBeforeTeardown
         internalInit()
         isInitialized = true
     }

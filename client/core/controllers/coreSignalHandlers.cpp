@@ -471,8 +471,16 @@ void CoreSignalHandlers::initBackNavigationHandler()
 
 void CoreSignalHandlers::initStrictKillSwitchHandler()
 {
+#ifdef Q_OS_ANDROID
+    connect(m_coreController->m_settingsUiController, &SettingsUiController::killSwitchConfigChangedByUser,
+            m_coreController->m_connectionController, [this](bool softEnabled, bool strictEnabled) {
+                Q_UNUSED(softEnabled);
+                m_coreController->m_connectionController->onKillSwitchModeChanged(strictEnabled);
+            });
+#else
     connect(m_coreController->m_settingsUiController, &SettingsUiController::strictKillSwitchEnabledChanged, m_coreController->m_connectionController,
             &ConnectionController::onKillSwitchModeChanged);
+#endif
 }
 
 void CoreSignalHandlers::initAndroidSettingsHandler()

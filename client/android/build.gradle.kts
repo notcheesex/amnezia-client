@@ -104,6 +104,10 @@ android {
         getByName("play") {
             java.setSrcDirs(listOf("play"))
         }
+
+        getByName("test") {
+            java.setSrcDirs(listOf("test"))
+        }
     }
 
     splits {
@@ -198,6 +202,7 @@ dependencies {
     implementation(libs.androidx.biometric)
 
     playImplementation(project(":billing"))
+    testImplementation(libs.junit)
 }
 
 fun DependencyHandler.playImplementation(dependency: Any): Dependency? =

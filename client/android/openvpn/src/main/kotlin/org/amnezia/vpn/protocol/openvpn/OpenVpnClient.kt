@@ -29,7 +29,8 @@ class OpenVpnClient(
     private val getLocalNetworks: (Boolean) -> List<InetNetwork>,
     internal var establish: (OpenVpnConfig.Builder) -> Int,
     private val protect: (Int) -> Boolean,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onTunTeardown: (Boolean) -> Unit = {}
 ) : ClientAPI_OpenVPNClient() {
 
     /**************************************************************************
@@ -277,10 +278,11 @@ class OpenVpnClient(
     // Indicates that tunnel is being torn down.
     // If disconnect == true, then the teardown is occurring
     // prior to final disconnect.
-    /* override fun tun_builder_teardown(disconnect: Boolean) {
+    override fun tun_builder_teardown(disconnect: Boolean) {
         Log.d(TAG, "tun_builder_teardown: $disconnect")
+        onTunTeardown(disconnect)
         super.tun_builder_teardown(disconnect)
-    } */
+    }
 
     /**************************************************************************
      * Connection control methods

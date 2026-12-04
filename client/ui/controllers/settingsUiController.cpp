@@ -30,7 +30,59 @@ SettingsUiController::SettingsUiController(SettingsController* settingsControlle
 #ifdef Q_OS_ANDROID
     connect(AndroidController::instance(), &AndroidController::notificationStateChanged, this, &SettingsUiController::onNotificationStateChanged);
     connect(AndroidController::instance(), &AndroidController::activityPaused, this, &SettingsUiController::activityPaused);
-    connect(AndroidController::instance(), &AndroidController::activityResumed, this, &SettingsUiController::activityResumed);
+    connect(AndroidController::instance(), &AndroidController::activityResumed, this, [this]() {
+        emit activityResumed();
+        requestOsLockdownStatus();
+    }, Qt::QueuedConnection);
+    connect(AndroidController::instance(), &AndroidController::killSwitchStateChanged, this,
+            [this](bool isBlocking, bool softEnabled, bool strictEnabled) {
+                const bool effectiveStrict = softEnabled && strictEnabled;
+                if (m_isKillSwitchBlocking != isBlocking) {
+                    m_isKillSwitchBlocking = isBlocking;
+                    emit isKillSwitchBlockingChanged();
+                }
+                if (m_settingsController->isKillSwitchEnabled() != softEnabled) {
+                    m_settingsController->toggleKillSwitch(softEnabled);
+                    emit killSwitchEnabledChanged();
+                }
+                if (m_settingsController->isStrictKillSwitchEnabled() != effectiveStrict) {
+                    m_settingsController->toggleStrictKillSwitch(effectiveStrict);
+                    emit strictKillSwitchEnabledChanged(effectiveStrict);
+                }
+            },
+            Qt::QueuedConnection);
+    connect(AndroidController::instance(), &AndroidController::osLockdownStatusChanged, this,
+            [this](bool isAlwaysOn, bool isLockdown) {
+                if (!m_hasOsLockdownStatus || m_isOsAlwaysOnVpnEnabled != isAlwaysOn || m_isOsLockdownEnabled != isLockdown) {
+                    m_hasOsLockdownStatus = true;
+                    m_isOsAlwaysOnVpnEnabled = isAlwaysOn;
+                    m_isOsLockdownEnabled = isLockdown;
+                    emit osLockdownStatusChanged();
+                }
+            },
+            Qt::QueuedConnection);
+    connect(AndroidController::instance(), &AndroidController::killSwitchRevoked, this,
+            [this]() {
+                if (m_isKillSwitchBlocking) {
+                    m_isKillSwitchBlocking = false;
+                    emit isKillSwitchBlockingChanged();
+                }
+                emit killSwitchRevoked();
+            },
+            Qt::QueuedConnection);
+    connect(AndroidController::instance(), &AndroidController::killSwitchPermissionDenied, this,
+            [this]() {
+                if (m_isKillSwitchBlocking) {
+                    m_isKillSwitchBlocking = false;
+                    emit isKillSwitchBlockingChanged();
+                }
+                if (m_settingsController->isStrictKillSwitchEnabled()) {
+                    m_settingsController->toggleStrictKillSwitch(false);
+                    emit strictKillSwitchEnabledChanged(false);
+                }
+                emit killSwitchPermissionDenied();
+            },
+            Qt::QueuedConnection);
 #endif
 
     m_settingsController->checkIfNeedDisableLogs();
@@ -135,6 +187,13 @@ void SettingsUiController::restoreAppConfigFromData(const QByteArray &data)
         emit restoreBackupFinished();
         emit autoStartChanged();
         emit startMinimizedChanged();
+#ifdef Q_OS_ANDROID
+        const bool softEnabled = m_settingsController->isKillSwitchEnabled();
+        const bool strictEnabled = softEnabled && m_settingsController->isStrictKillSwitchEnabled();
+        emit killSwitchEnabledChanged();
+        emit strictKillSwitchEnabledChanged(strictEnabled);
+        emit killSwitchConfigChangedByUser(softEnabled, strictEnabled);
+#endif
 
         if (m_settingsController->unsupportedFormatConfigsSkippedCount() > 0) {
             emit errorOccurred(ErrorCode::RestoreBackupUnsupportedConfigsSkipped);
@@ -155,6 +214,11 @@ void SettingsUiController::clearSettings()
     emit autoStartChanged();
     emit startMinimizedChanged();
     emit resetLanguageToSystem();
+#ifdef Q_OS_ANDROID
+    emit killSwitchEnabledChanged();
+    emit strictKillSwitchEnabledChanged(false);
+    emit killSwitchConfigChangedByUser(false, false);
+#endif
 
     emit changeSettingsFinished(tr("All settings have been reset to default values"));
 
@@ -245,12 +309,22 @@ bool SettingsUiController::isKillSwitchEnabled()
 void SettingsUiController::toggleKillSwitch(bool enable)
 {
     m_settingsController->toggleKillSwitch(enable);
+#ifdef Q_OS_ANDROID
+    if (!enable && m_settingsController->isStrictKillSwitchEnabled()) {
+        m_settingsController->toggleStrictKillSwitch(false);
+    }
+    const bool effectiveStrict = enable && isStrictKillSwitchEnabled();
+    emit killSwitchEnabledChanged();
+    emit strictKillSwitchEnabledChanged(effectiveStrict);
+    emit killSwitchConfigChangedByUser(enable, effectiveStrict);
+#else
     emit killSwitchEnabledChanged();
     if (enable == false) {
         emit strictKillSwitchEnabledChanged(false);
     } else {
         emit strictKillSwitchEnabledChanged(isStrictKillSwitchEnabled());
     }
+#endif
 }
 
 bool SettingsUiController::isStrictKillSwitchEnabled()
@@ -260,8 +334,59 @@ bool SettingsUiController::isStrictKillSwitchEnabled()
 
 void SettingsUiController::toggleStrictKillSwitch(bool enable)
 {
+#ifdef Q_OS_ANDROID
+    if (enable && !m_settingsController->isKillSwitchEnabled()) {
+        m_settingsController->toggleKillSwitch(true);
+        emit killSwitchEnabledChanged();
+    }
     m_settingsController->toggleStrictKillSwitch(enable);
     emit strictKillSwitchEnabledChanged(enable);
+    emit killSwitchConfigChangedByUser(m_settingsController->isKillSwitchEnabled(), enable);
+#else
+    m_settingsController->toggleStrictKillSwitch(enable);
+    emit strictKillSwitchEnabledChanged(enable);
+#endif
+}
+
+bool SettingsUiController::isKillSwitchBlocking() const
+{
+    return m_isKillSwitchBlocking;
+}
+
+bool SettingsUiController::isOsAlwaysOnVpnEnabled() const
+{
+    return m_isOsAlwaysOnVpnEnabled;
+}
+
+bool SettingsUiController::isOsLockdownEnabled() const
+{
+    return m_isOsLockdownEnabled;
+}
+
+bool SettingsUiController::hasOsLockdownStatus() const
+{
+    return m_hasOsLockdownStatus;
+}
+
+void SettingsUiController::disableKillSwitchBlock()
+{
+#ifdef Q_OS_ANDROID
+    AndroidController::instance()->disableKillSwitchBlock();
+#endif
+}
+
+void SettingsUiController::openVpnSettings()
+{
+#ifdef Q_OS_ANDROID
+    AndroidController::instance()->openVpnSettings();
+#endif
+}
+
+void SettingsUiController::requestOsLockdownStatus()
+{
+#ifdef Q_OS_ANDROID
+    AndroidController::instance()->requestOsLockdownStatus();
+#endif
 }
 
 bool SettingsUiController::isNotificationPermissionGranted()

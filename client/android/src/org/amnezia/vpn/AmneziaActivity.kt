@@ -137,6 +137,26 @@ class AmneziaActivity : QtActivity() {
                         // todo: add error reporting to Qt
                         QtAndroidController.onServiceError()
                     }
+
+                    ServiceEvent.KILL_SWITCH_STATE_CHANGED -> {
+                        val isBlocking = msg.data?.getBoolean(MSG_IS_BLOCKING, false) ?: false
+                        val softEnabled = msg.data?.getBoolean(MSG_KILL_SWITCH_ENABLED, false) ?: false
+                        val strictEnabled = msg.data?.getBoolean(MSG_STRICT_KILL_SWITCH_ENABLED, false) ?: false
+                        Prefs.save(PREFS_KILL_SWITCH_ENABLED, softEnabled)
+                        Prefs.save(PREFS_STRICT_KILL_SWITCH_ENABLED, strictEnabled)
+                        Prefs.save(PREFS_KILL_SWITCH_INITIALIZED, true)
+                        QtAndroidController.onKillSwitchStateChanged(isBlocking, softEnabled, strictEnabled)
+                    }
+
+                    ServiceEvent.OS_LOCKDOWN_STATUS -> {
+                        val isAlwaysOn = msg.data?.getBoolean(MSG_IS_ALWAYS_ON, false) ?: false
+                        val isLockdown = msg.data?.getBoolean(MSG_IS_LOCKDOWN, false) ?: false
+                        QtAndroidController.onOsLockdownStatusChanged(isAlwaysOn, isLockdown)
+                    }
+
+                    ServiceEvent.KILL_SWITCH_REVOKED -> {
+                        QtAndroidController.onKillSwitchRevoked()
+                    }
                 }
             }
         }
@@ -162,6 +182,8 @@ class AmneziaActivity : QtActivity() {
                 isServiceConnected = true
                 if (isWaitingStatus) {
                     vpnServiceMessenger.send(Action.REQUEST_STATUS, replyTo = activityMessenger)
+                } else {
+                    vpnServiceMessenger.send(Action.REQUEST_OS_LOCKDOWN_STATUS, replyTo = activityMessenger)
                 }
             }
 
@@ -271,11 +293,34 @@ class AmneziaActivity : QtActivity() {
         Log.d(TAG, "Start Amnezia activity")
         mainScope.launch {
             qtInitialized.await()
-            vpnProto?.let { proto ->
-                if (AmneziaVpnService.isRunning(applicationContext, proto.processName)) {
-                    doBindService()
-                }
+            val runningProto = findRunningVpnProto()
+            if (runningProto != null) {
+                vpnProto = runningProto
+                doBindService()
+            } else {
+                syncKillSwitchStateFromStore()
             }
+        }
+    }
+
+    private fun findRunningVpnProto(): VpnProto? =
+        vpnProto?.takeIf {
+            AmneziaVpnService.isRunning(applicationContext, it.processName)
+        } ?: VpnProto.entries.firstOrNull {
+            AmneziaVpnService.isRunning(applicationContext, it.processName)
+        }
+
+    private suspend fun syncKillSwitchStateFromStore() {
+        val state = VpnStateStore.getVpnState()
+        val hasInitializedPrefs = state.killSwitchInitialized || Prefs.load<Boolean>(PREFS_KILL_SWITCH_INITIALIZED)
+        if (hasInitializedPrefs) {
+            val soft = if (state.killSwitchInitialized) state.softKillSwitchEnabled else Prefs.load(PREFS_KILL_SWITCH_ENABLED)
+            val strict = if (state.killSwitchInitialized) state.strictKillSwitchEnabled else Prefs.load(PREFS_STRICT_KILL_SWITCH_ENABLED)
+            val blocking = state.isBlocking && findRunningVpnProto() != null
+            QtAndroidController.onKillSwitchStateChanged(blocking, soft, strict)
+        }
+        if (state.hasOsLockdownStatus) {
+            QtAndroidController.onOsLockdownStatusChanged(state.isOsAlwaysOn, state.isOsLockdown)
         }
     }
 
@@ -559,7 +604,10 @@ class AmneziaActivity : QtActivity() {
      * Methods of starting and stopping VpnService
      */
     @MainThread
-    private fun checkVpnPermission(onPermissionGranted: () -> Unit) {
+    private fun checkVpnPermission(
+        onPermissionGranted: () -> Unit,
+        onPermissionDenied: () -> Unit = {}
+    ) {
         Log.d(TAG, "Check VPN permission")
         VpnService.prepare(applicationContext)?.let { intent ->
             startActivityForResult(intent, CHECK_VPN_PERMISSION_ACTION_CODE, ActivityResultHandler(
@@ -571,6 +619,7 @@ class AmneziaActivity : QtActivity() {
                 onFail = {
                     Log.w(TAG, "Vpn permission denied")
                     showOnVpnPermissionRejectDialog()
+                    onPermissionDenied()
                     mainScope.launch {
                         qtInitialized.await()
                         QtAndroidController.onVpnPermissionRejected()
@@ -635,11 +684,29 @@ class AmneziaActivity : QtActivity() {
             Log.v(TAG, "Proto from config: $proto, current proto: $vpnProto")
             if (isServiceConnected) {
                 if (proto.serviceClass == vpnProto?.serviceClass) {
+                    runBlocking {
+                        VpnStateStore.store { it.copy(handoffTargetService = null) }
+                    }
                     vpnProto = proto
                     connectToVpn(vpnConfig)
                     return
                 }
+                // Cross-service switch (e.g. from AwgService blocking TUN to XrayService):
+                // record handoff target so the previous service handles onRevoke() silently.
+                runBlocking {
+                    VpnStateStore.store { it.copy(handoffTargetService = proto.serviceClass.name) }
+                }
                 doUnbindService()
+            } else {
+                val runningOther = findRunningVpnProto()
+                val targetHandoff = if (runningOther != null && runningOther.serviceClass != proto.serviceClass) {
+                    proto.serviceClass.name
+                } else {
+                    null
+                }
+                runBlocking {
+                    VpnStateStore.store { it.copy(handoffTargetService = targetHandoff) }
+                }
             }
             vpnProto = proto
             isWaitingStatus = false
@@ -682,6 +749,29 @@ class AmneziaActivity : QtActivity() {
         }
     }
 
+    private fun startBlockingVpnService(softEnabled: Boolean, strictEnabled: Boolean) {
+        val targetProto = findRunningVpnProto() ?: vpnProto ?: VpnProto.AWG
+        vpnProto = targetProto
+        isWaitingStatus = true
+        runBlocking {
+            VpnStateStore.store { it.copy(handoffTargetService = null) }
+        }
+        Log.d(TAG, "Start blocking VPN service: $targetProto")
+        Intent(this, targetProto.serviceClass).apply {
+            putExtra(EXTRA_ENABLE_BLOCKING, true)
+            putExtra(EXTRA_SOFT_KILL_SWITCH, softEnabled)
+            putExtra(EXTRA_STRICT_KILL_SWITCH, strictEnabled)
+        }.also {
+            try {
+                ContextCompat.startForegroundService(this, it)
+                doBindService()
+            } catch (e: SecurityException) {
+                Log.e(TAG, "Failed to start ${targetProto.serviceClass.simpleName} for Kill Switch: $e")
+                QtAndroidController.onServiceError()
+            }
+        }
+    }
+
     @MainThread
     private fun disconnectFromVpn() {
         Log.d(TAG, "Disconnect from VPN")
@@ -695,6 +785,156 @@ class AmneziaActivity : QtActivity() {
     fun qtAndroidControllerInitialized() {
         Log.v(TAG, "Qt Android controller initialized")
         qtInitialized.complete(Unit)
+        mainScope.launch {
+            if (!isServiceConnected) {
+                syncKillSwitchStateFromStore()
+            }
+        }
+    }
+
+    @Suppress("unused")
+    fun setKillSwitchConfig(softEnabled: Boolean, strictEnabled: Boolean) {
+        Log.d(TAG, "setKillSwitchConfig(soft=$softEnabled, strict=$strictEnabled)")
+        mainScope.launch {
+            if (strictEnabled) {
+                // Always verify VPN permission before enabling Strict Kill Switch (even if bound),
+                // since permission may have been revoked externally.
+                checkVpnPermission(
+                    onPermissionGranted = {
+                        mainScope.launch {
+                            persistKillSwitchConfig(softEnabled, true)
+                            if (isServiceConnected) {
+                                sendSetKillSwitchConfigToService(softEnabled, true)
+                            } else {
+                                checkNotificationPermission {
+                                    startBlockingVpnService(softEnabled, true)
+                                }
+                            }
+                        }
+                    },
+                    onPermissionDenied = {
+                        mainScope.launch {
+                            persistKillSwitchConfig(softEnabled, false)
+                            if (isServiceConnected) {
+                                sendSetKillSwitchConfigToService(softEnabled, false)
+                            }
+                            qtInitialized.await()
+                            QtAndroidController.onKillSwitchPermissionDenied()
+                            QtAndroidController.onKillSwitchStateChanged(false, softEnabled, false)
+                        }
+                    }
+                )
+            } else {
+                persistKillSwitchConfig(softEnabled, false)
+                if (isServiceConnected) {
+                    sendSetKillSwitchConfigToService(softEnabled, false)
+                } else {
+                    val runningProto = findRunningVpnProto()
+                    if (runningProto != null) {
+                        sendBroadcast(
+                            Intent(ACTION_SET_KILL_SWITCH_CONFIG).apply {
+                                setPackage(packageName)
+                                putExtra(EXTRA_SOFT_KILL_SWITCH, softEnabled)
+                                putExtra(EXTRA_STRICT_KILL_SWITCH, false)
+                            }
+                        )
+                        if (!isInBoundState) {
+                            vpnProto = runningProto
+                            doBindService()
+                        }
+                    } else {
+                        QtAndroidController.onKillSwitchStateChanged(false, softEnabled, false)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun persistKillSwitchConfig(softEnabled: Boolean, strictEnabled: Boolean) {
+        Prefs.save(PREFS_KILL_SWITCH_ENABLED, softEnabled)
+        Prefs.save(PREFS_STRICT_KILL_SWITCH_ENABLED, strictEnabled)
+        Prefs.save(PREFS_KILL_SWITCH_INITIALIZED, true)
+        VpnStateStore.store {
+            it.copy(
+                softKillSwitchEnabled = softEnabled,
+                strictKillSwitchEnabled = strictEnabled,
+                killSwitchInitialized = true
+            )
+        }
+    }
+
+    private fun sendSetKillSwitchConfigToService(softEnabled: Boolean, strictEnabled: Boolean) {
+        vpnServiceMessenger.send {
+            Action.SET_KILL_SWITCH_CONFIG.packToMessage {
+                putBoolean(MSG_KILL_SWITCH_ENABLED, softEnabled)
+                putBoolean(MSG_STRICT_KILL_SWITCH_ENABLED, strictEnabled)
+            }
+        }
+    }
+
+    @Suppress("unused")
+    fun disableKillSwitchBlock() {
+        Log.d(TAG, "disableKillSwitchBlock")
+        mainScope.launch {
+            val currentState = VpnStateStore.getVpnState()
+            val softEnabled = if (currentState.killSwitchInitialized) {
+                currentState.softKillSwitchEnabled
+            } else {
+                Prefs.load(PREFS_KILL_SWITCH_ENABLED)
+            }
+            Prefs.save(PREFS_KILL_SWITCH_ENABLED, softEnabled)
+            Prefs.save(PREFS_STRICT_KILL_SWITCH_ENABLED, false)
+            Prefs.save(PREFS_KILL_SWITCH_INITIALIZED, true)
+            VpnStateStore.store {
+                it.copy(
+                    isBlocking = false,
+                    softKillSwitchEnabled = softEnabled,
+                    strictKillSwitchEnabled = false,
+                    killSwitchInitialized = true
+                )
+            }
+
+            if (isServiceConnected) {
+                vpnServiceMessenger.send(Action.DISABLE_KILL_SWITCH_BLOCK)
+            } else {
+                if (findRunningVpnProto() != null) {
+                    sendBroadcast(
+                        Intent(ACTION_DISABLE_KILL_SWITCH).apply {
+                            setPackage(packageName)
+                        }
+                    )
+                }
+                QtAndroidController.onKillSwitchStateChanged(false, softEnabled, false)
+            }
+        }
+    }
+
+    @Suppress("unused")
+    fun openVpnSettings() {
+        Log.d(TAG, "openVpnSettings")
+        mainScope.launch {
+            try {
+                startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
+            } catch (e: ActivityNotFoundException) {
+                Log.e(TAG, "Failed to open Android VPN settings: $e")
+                Toast.makeText(this@AmneziaActivity, "Unsupported", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    @Suppress("unused")
+    fun requestOsLockdownStatus() {
+        Log.d(TAG, "requestOsLockdownStatus")
+        mainScope.launch {
+            if (isServiceConnected) {
+                vpnServiceMessenger.send(Action.REQUEST_OS_LOCKDOWN_STATUS, replyTo = activityMessenger)
+            } else {
+                val state = VpnStateStore.getVpnState()
+                if (state.hasOsLockdownStatus) {
+                    QtAndroidController.onOsLockdownStatusChanged(state.isOsAlwaysOn, state.isOsLockdown)
+                }
+            }
+        }
     }
 
     @Suppress("unused")
@@ -722,8 +962,19 @@ class AmneziaActivity : QtActivity() {
         Log.v(TAG, "Reset server: $index")
         mainScope.launch {
             VpnStateStore.store {
-                if (index == -1 || it.serverIndex == index) {
-                    VpnState.defaultState
+                if (index == -1) {
+                    VpnState.defaultState.copy(
+                        isOsAlwaysOn = it.isOsAlwaysOn,
+                        isOsLockdown = it.isOsLockdown,
+                        hasOsLockdownStatus = it.hasOsLockdownStatus
+                    )
+                } else if (it.serverIndex == index) {
+                    it.copy(
+                        protocolState = VpnState.defaultState.protocolState,
+                        serverName = null,
+                        serverIndex = -1,
+                        vpnProto = null
+                    )
                 } else if (it.serverIndex > index) {
                     it.copy(serverIndex = it.serverIndex - 1)
                 } else {

@@ -35,4 +35,9 @@ object QtAndroidController {
 
     external fun onActivityPaused()
     external fun onActivityResumed()
+
+    external fun onKillSwitchStateChanged(isBlocking: Boolean, softEnabled: Boolean, strictEnabled: Boolean)
+    external fun onOsLockdownStatusChanged(isAlwaysOn: Boolean, isLockdown: Boolean)
+    external fun onKillSwitchRevoked()
+    external fun onKillSwitchPermissionDenied()
 }

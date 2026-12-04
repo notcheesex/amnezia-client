@@ -54,6 +54,20 @@ private slots:
     }
 
     // -----------------------------------------------------------------------
+    // Android default: both Soft and Strict KillSwitch MUST default to false
+    // so fresh installs and upgrades never unexpectedly block traffic.
+    // -----------------------------------------------------------------------
+    void testKillSwitchDefaultsOffOnAndroid()
+    {
+#ifdef Q_OS_ANDROID
+        QVERIFY2(!m_coreController->m_appSettingsRepository->isKillSwitchEnabled(),
+                 "killSwitchEnabled must default to false on Android");
+        QVERIFY2(!m_coreController->m_appSettingsRepository->isStrictKillSwitchEnabled(),
+                 "strictKillSwitchEnabled must default to false on Android");
+#endif
+    }
+
+    // -----------------------------------------------------------------------
     // Android safety: killSwitch and autoConnect must be DISABLED after restore
     // even if the backup was created with them enabled.
     // (SettingsController::restoreAppConfigFromData unconditionally resets
@@ -70,17 +84,20 @@ private slots:
 
         // Enable dangerous settings before creating the backup
         m_coreController->m_appSettingsRepository->setKillSwitchEnabled(true);
+        m_coreController->m_appSettingsRepository->setStrictKillSwitchEnabled(true);
         m_coreController->m_appSettingsRepository->setAutoConnect(true);
 
         QVERIFY(m_coreController->m_appSettingsRepository->isKillSwitchEnabled());
+        QVERIFY(m_coreController->m_appSettingsRepository->isStrictKillSwitchEnabled());
         QVERIFY(m_coreController->m_appSettingsRepository->isAutoConnect());
 
         const QByteArray backup = m_coreController->m_settingsController->backupAppConfig();
         QVERIFY(!backup.isEmpty());
 
         const QJsonObject backupJson = QJsonDocument::fromJson(backup).object();
-        qInfo() << "Backup killSwitchEnabled :" << backupJson.value("Conf/killSwitchEnabled").toBool();
-        qInfo() << "Backup autoConnect       :" << backupJson.value("Conf/autoConnect").toBool();
+        qInfo() << "Backup killSwitchEnabled       :" << backupJson.value("Conf/killSwitchEnabled").toBool();
+        qInfo() << "Backup strictKillSwitchEnabled :" << backupJson.value("Conf/strictKillSwitchEnabled").toBool();
+        qInfo() << "Backup autoConnect             :" << backupJson.value("Conf/autoConnect").toBool();
 
         m_settings->clearSettings();
         m_coreController->m_serversRepository->invalidateCache();
@@ -89,13 +106,17 @@ private slots:
         QVERIFY2(err == ErrorCode::NoError, "Restore must succeed");
 
         const bool killSwitch = m_coreController->m_appSettingsRepository->isKillSwitchEnabled();
+        const bool strictKillSwitch = m_coreController->m_appSettingsRepository->isStrictKillSwitchEnabled();
         const bool autoConnect = m_coreController->m_appSettingsRepository->isAutoConnect();
 
-        qInfo() << "killSwitchEnabled after restore:" << killSwitch;
-        qInfo() << "autoConnect after restore      :" << autoConnect;
+        qInfo() << "killSwitchEnabled after restore      :" << killSwitch;
+        qInfo() << "strictKillSwitchEnabled after restore:" << strictKillSwitch;
+        qInfo() << "autoConnect after restore            :" << autoConnect;
 
         QVERIFY2(!killSwitch,
                  "killSwitch must be DISABLED after restore on Android (safety reset)");
+        QVERIFY2(!strictKillSwitch,
+                 "strictKillSwitch must be DISABLED after restore on Android (safety reset)");
         QVERIFY2(!autoConnect,
                  "autoConnect must be DISABLED after restore on Android (safety reset)");
     }

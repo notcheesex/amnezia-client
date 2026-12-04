@@ -99,16 +99,20 @@ class AmneziaTileService : TileService() {
         super.onStartListening()
         scope.launch {
             Log.d(TAG, "Start listening")
-            vpnProto = VpnStateStore.getVpnState().vpnProto
-            vpnProto.also { proto ->
-                if (proto != null && AmneziaVpnService.isRunning(applicationContext, proto.processName)) {
-                    Log.d(TAG, "Vpn service is running")
-                    doBindService()
-                } else {
-                    Log.d(TAG, "Vpn service is not running")
-                    isServiceConnected = false
-                    updateVpnState(DISCONNECTED)
-                }
+            val storedProto = VpnStateStore.getVpnState().vpnProto
+            val runningProto = storedProto?.takeIf {
+                AmneziaVpnService.isRunning(applicationContext, it.processName)
+            } ?: VpnProto.entries.firstOrNull {
+                AmneziaVpnService.isRunning(applicationContext, it.processName)
+            }
+            vpnProto = runningProto ?: storedProto
+            if (runningProto != null) {
+                Log.d(TAG, "Vpn service is running ($runningProto)")
+                doBindService()
+            } else {
+                Log.d(TAG, "Vpn service is not running")
+                isServiceConnected = false
+                updateVpnState(DISCONNECTED, isBlocking = false)
             }
             vpnStateListeningJob = launchVpnStateListening()
         }
@@ -233,8 +237,15 @@ class AmneziaTileService : TileService() {
         }
     }
 
-    private fun updateVpnState(state: ProtocolState) =
-        scope.launch { VpnStateStore.store { it.copy(protocolState = state) } }
+    private fun updateVpnState(state: ProtocolState, isBlocking: Boolean? = null) =
+        scope.launch {
+            VpnStateStore.store {
+                it.copy(
+                    protocolState = state,
+                    isBlocking = isBlocking ?: it.isBlocking
+                )
+            }
+        }
 
     private fun launchVpnStateListening() =
         scope.launch { VpnStateStore.dataFlow().collectLatest(::updateTile) }
@@ -254,7 +265,11 @@ class AmneziaTileService : TileService() {
 
                 DISCONNECTED, UNKNOWN -> {
                     state = Tile.STATE_INACTIVE
-                    subtitleCompat = null
+                    subtitleCompat = if (vpnState.isBlocking) {
+                        getString(R.string.killSwitchTileBlocked)
+                    } else {
+                        null
+                    }
                 }
 
                 CONNECTING, DISCONNECTING, RECONNECTING -> {
