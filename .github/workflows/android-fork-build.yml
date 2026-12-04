@@ -9,18 +9,20 @@ on:
       abi:
         description: 'Android ABI(s) to build'
         required: true
-        default: 'arm64-v8a'
+        default: 'all'
         type: choice
         options:
+          - all
           - arm64-v8a
           - x86_64
           - both
       android_target:
-        description: 'Android target profile'
+        description: 'Android target profile(s)'
         required: true
-        default: 'android11+'
+        default: 'all'
         type: choice
         options:
+          - all
           - android11+
           - android9-10
 
@@ -32,32 +34,52 @@ env:
   TARGET_SDK_PLATFORM: 'android-36'
 
 jobs:
-  build-android-apk:
-    name: Build Android APK (${{ inputs.android_target || 'android11+' }}, ${{ inputs.abi || 'arm64-v8a' }})
+  plan:
+    name: Plan build matrix
     runs-on: ubuntu-24.04
-
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      abi: ${{ steps.set-matrix.outputs.abi }}
     steps:
-      - name: Configure target matrix variables
-        id: cfg
+      - name: Compute target matrix
+        id: set-matrix
         shell: bash
         run: |
-          ABI="${{ inputs.abi || 'arm64-v8a' }}"
-          TARGET="${{ inputs.android_target || 'android11+' }}"
+          TARGET="${{ inputs.android_target || 'all' }}"
+          ABI="${{ inputs.abi || 'all' }}"
           echo "abi=$ABI" >> "$GITHUB_OUTPUT"
-          echo "android_target=$TARGET" >> "$GITHUB_OUTPUT"
-          if [[ "$TARGET" == "android11+" ]]; then
-            echo "qt_version=6.10.3" >> "$GITHUB_OUTPUT"
-            echo "min_sdk=30" >> "$GITHUB_OUTPUT"
-            echo "max_sdk=" >> "$GITHUB_OUTPUT"
-            echo "version_code_offset=1" >> "$GITHUB_OUTPUT"
-            echo "android_platform=android-30" >> "$GITHUB_OUTPUT"
-          else
-            echo "qt_version=6.10.1" >> "$GITHUB_OUTPUT"
-            echo "min_sdk=28" >> "$GITHUB_OUTPUT"
-            echo "max_sdk=29" >> "$GITHUB_OUTPUT"
-            echo "version_code_offset=0" >> "$GITHUB_OUTPUT"
-            echo "android_platform=android-28" >> "$GITHUB_OUTPUT"
-          fi
+          case "$TARGET" in
+            all)
+              MATRIX='[{"label":"android11+","qt_version":"6.10.3","min_sdk":30,"max_sdk":"","version_code_offset":1,"android_platform":"android-30"},{"label":"android9-10","qt_version":"6.10.1","min_sdk":28,"max_sdk":"29","version_code_offset":0,"android_platform":"android-28"}]'
+              ;;
+            android11+)
+              MATRIX='[{"label":"android11+","qt_version":"6.10.3","min_sdk":30,"max_sdk":"","version_code_offset":1,"android_platform":"android-30"}]'
+              ;;
+            android9-10)
+              MATRIX='[{"label":"android9-10","qt_version":"6.10.1","min_sdk":28,"max_sdk":"29","version_code_offset":0,"android_platform":"android-28"}]'
+              ;;
+            *)
+              echo "Unsupported android_target: $TARGET"
+              exit 1
+              ;;
+          esac
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build-android-apk:
+    name: Build Android APK (${{ matrix.label }}, ${{ needs.plan.outputs.abi }})
+    needs: plan
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Checkout sources
         uses: actions/checkout@v4
@@ -74,13 +96,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/Qt
-          key: qt-${{ runner.os }}-${{ steps.cfg.outputs.qt_version }}-${{ steps.cfg.outputs.abi }}-v1
+          key: qt-${{ runner.os }}-${{ matrix.qt_version }}-${{ needs.plan.outputs.abi }}-v1
 
       - name: Install desktop Qt
         if: steps.qt-cache.outputs.cache-hit != 'true'
         uses: jurplel/install-qt-action@v4.3.1
         with:
-          version: ${{ steps.cfg.outputs.qt_version }}
+          version: ${{ matrix.qt_version }}
           host: 'linux'
           target: 'desktop'
           arch: 'linux_gcc_64'
@@ -90,10 +112,10 @@ jobs:
           extra: '--base ${{ env.QT_MIRROR }}'
 
       - name: Install android_arm64_v8a Qt
-        if: steps.qt-cache.outputs.cache-hit != 'true' && (steps.cfg.outputs.abi == 'arm64-v8a' || steps.cfg.outputs.abi == 'both')
+        if: steps.qt-cache.outputs.cache-hit != 'true' && (needs.plan.outputs.abi == 'all' || needs.plan.outputs.abi == 'arm64-v8a' || needs.plan.outputs.abi == 'both')
         uses: jurplel/install-qt-action@v4.3.1
         with:
-          version: ${{ steps.cfg.outputs.qt_version }}
+          version: ${{ matrix.qt_version }}
           host: 'all_os'
           target: 'android'
           arch: 'android_arm64_v8a'
@@ -102,14 +124,40 @@ jobs:
           py7zrversion: '==0.22.*'
           extra: '--base ${{ env.QT_MIRROR }}'
 
-      - name: Install android_x86_64 Qt
-        if: steps.qt-cache.outputs.cache-hit != 'true' && (steps.cfg.outputs.abi == 'x86_64' || steps.cfg.outputs.abi == 'both')
+      - name: Install android_armv7 Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true' && needs.plan.outputs.abi == 'all'
         uses: jurplel/install-qt-action@v4.3.1
         with:
-          version: ${{ steps.cfg.outputs.qt_version }}
+          version: ${{ matrix.qt_version }}
+          host: 'all_os'
+          target: 'android'
+          arch: 'android_armv7'
+          modules: ${{ env.QT_MODULES }}
+          dir: ${{ runner.temp }}
+          py7zrversion: '==0.22.*'
+          extra: '--base ${{ env.QT_MIRROR }}'
+
+      - name: Install android_x86_64 Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true' && (needs.plan.outputs.abi == 'all' || needs.plan.outputs.abi == 'x86_64' || needs.plan.outputs.abi == 'both')
+        uses: jurplel/install-qt-action@v4.3.1
+        with:
+          version: ${{ matrix.qt_version }}
           host: 'all_os'
           target: 'android'
           arch: 'android_x86_64'
+          modules: ${{ env.QT_MODULES }}
+          dir: ${{ runner.temp }}
+          py7zrversion: '==0.22.*'
+          extra: '--base ${{ env.QT_MIRROR }}'
+
+      - name: Install android_x86 Qt
+        if: steps.qt-cache.outputs.cache-hit != 'true' && needs.plan.outputs.abi == 'all'
+        uses: jurplel/install-qt-action@v4.3.1
+        with:
+          version: ${{ matrix.qt_version }}
+          host: 'all_os'
+          target: 'android'
+          arch: 'android_x86'
           modules: ${{ env.QT_MODULES }}
           dir: ${{ runner.temp }}
           py7zrversion: '==0.22.*'
@@ -124,7 +172,7 @@ jobs:
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v4
         with:
-          packages: "platforms;${{ env.TARGET_SDK_PLATFORM }} build-tools;${{ env.BUILD_TOOLS_VERSION }} platforms;${{ steps.cfg.outputs.android_platform }} ndk;${{ env.NDK_VERSION }}"
+          packages: "platforms;${{ env.TARGET_SDK_PLATFORM }} build-tools;${{ env.BUILD_TOOLS_VERSION }} platforms;${{ matrix.android_platform }} ndk;${{ env.NDK_VERSION }}"
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -138,10 +186,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.conan2
-          key: conan-${{ runner.os }}-${{ steps.cfg.outputs.android_target }}-${{ steps.cfg.outputs.abi }}-${{ hashFiles('conanfile.py', 'recipes/**/conanfile.py') }}
+          key: conan-${{ runner.os }}-${{ matrix.label }}-${{ needs.plan.outputs.abi }}-${{ hashFiles('conanfile.py', 'recipes/**/conanfile.py') }}
           restore-keys: |
-            conan-${{ runner.os }}-${{ steps.cfg.outputs.android_target }}-${{ steps.cfg.outputs.abi }}-
-            conan-${{ runner.os }}-${{ steps.cfg.outputs.android_target }}-
+            conan-${{ runner.os }}-${{ matrix.label }}-${{ needs.plan.outputs.abi }}-
+            conan-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -156,7 +204,7 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: android-fork-${{ steps.cfg.outputs.android_target }}-${{ steps.cfg.outputs.abi }}
+          key: android-fork-${{ matrix.label }}-${{ needs.plan.outputs.abi }}
           max-size: 1G
 
       - name: Prepare signing keystore
@@ -171,10 +219,12 @@ jobs:
             echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
             ALIAS="${KEYSTORE_ALIAS:-amnezia-fork}"
             PASS="${KEYSTORE_PASS:?ANDROID_KEYSTORE_PASS must be set when ANDROID_KEYSTORE_BASE64 is provided}"
+            echo "Using permanent keystore from GitHub Secrets (alias: $ALIAS)"
           else
             ALIAS="amnezia-fork"
             PASS="amneziaforkpass"
-            keytool -genkeypair -v \
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; generating ephemeral build keystore"
+            keytool -genkeypair \
               -keystore "$KEYSTORE_PATH" \
               -storetype PKCS12 \
               -keyalg RSA -keysize 2048 -validity 10000 \
@@ -188,66 +238,102 @@ jobs:
           echo "QT_ANDROID_KEYSTORE_STORE_PASS=$PASS" >> "$GITHUB_ENV"
           echo "QT_ANDROID_KEYSTORE_KEY_PASS=$PASS" >> "$GITHUB_ENV"
 
-      - name: Build signed Android APK
+      - name: Build and verify signed Android APK(s)
         env:
           QT_INSTALL_DIR: ${{ runner.temp }}
-          QT_VERSION: ${{ steps.cfg.outputs.qt_version }}
-          ANDROID_PLATFORM: ${{ steps.cfg.outputs.android_platform }}
+          QT_VERSION: ${{ matrix.qt_version }}
+          ANDROID_PLATFORM: ${{ matrix.android_platform }}
           ANDROID_NDK_VERSION: ${{ env.NDK_VERSION }}
-          APP_ANDROID_MIN_SDK: ${{ steps.cfg.outputs.min_sdk }}
-          APP_ANDROID_MAX_SDK: ${{ steps.cfg.outputs.max_sdk }}
-          APP_ANDROID_VERSION_CODE_OFFSET: ${{ steps.cfg.outputs.version_code_offset }}
+          APP_ANDROID_MIN_SDK: ${{ matrix.min_sdk }}
+          APP_ANDROID_MAX_SDK: ${{ matrix.max_sdk }}
+          APP_ANDROID_VERSION_CODE_OFFSET: ${{ matrix.version_code_offset }}
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         shell: bash
         run: |
+          set -euo pipefail
           export ANDROID_SDK_ROOT="${ANDROID_HOME}"
           export ANDROID_NDK_ROOT="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          ABI="${{ steps.cfg.outputs.abi }}"
+          ABI="${{ needs.plan.outputs.abi }}"
           ABI_ARGS=()
+          SPLIT_ABIS=()
           case "$ABI" in
-            arm64-v8a) ABI_ARGS=(--abi arm64-v8a) ;;
-            x86_64)    ABI_ARGS=(--abi x86_64) ;;
-            both)      ABI_ARGS=(--abi arm64-v8a --abi x86_64) ;;
-            *)         echo "Unsupported abi input: $ABI"; exit 1 ;;
+            all)
+              SPLIT_ABIS=(arm64-v8a armeabi-v7a x86 x86_64)
+              ;;
+            arm64-v8a)
+              ABI_ARGS=(--abi arm64-v8a)
+              ;;
+            x86_64)
+              ABI_ARGS=(--abi x86_64)
+              ;;
+            both)
+              ABI_ARGS=(--abi arm64-v8a --abi x86_64)
+              SPLIT_ABIS=(arm64-v8a x86_64)
+              ;;
+            *)
+              echo "Unsupported abi input: $ABI"
+              exit 1
+              ;;
           esac
 
-          deploy/build.sh -t android "${ABI_ARGS[@]}" --sign
+          if [[ ${#ABI_ARGS[@]} -gt 0 ]]; then
+            deploy/build.sh -t android "${ABI_ARGS[@]}" --sign
+          else
+            deploy/build.sh -t android --sign
+          fi
 
           OUT="deploy/artifacts"
           rm -rf "$OUT" && mkdir -p "$OUT"
           VERSION=$(grep '^CMAKE_PROJECT_VERSION:STATIC=' deploy/build/CMakeCache.txt | cut -d= -f2)
-          LABEL="${{ steps.cfg.outputs.android_target }}"
+          LABEL="${{ matrix.label }}"
           ANDROID_BUILD="deploy/build/client/android-build"
+          GRADLE_APK_DIR="$ANDROID_BUILD/build/outputs/apk/oss/release"
 
-          if [[ "$ABI" == "both" ]]; then
-            cp "$ANDROID_BUILD/AmneziaVPN.apk" "$OUT/AmneziaVPN_${VERSION}_${LABEL}_universal.apk"
-            for abi in arm64-v8a x86_64; do
-              cp "$ANDROID_BUILD/build/outputs/apk/oss/release/"*-"${abi}"-release.apk \
+          echo "=== Gradle release APK outputs ==="
+          ls -lh "$GRADLE_APK_DIR"
+
+          if [[ ${#SPLIT_ABIS[@]} -gt 0 ]]; then
+            UNIVERSAL_SRC=$(ls "$GRADLE_APK_DIR"/*-universal-release.apk 2>/dev/null | head -n 1 || true)
+            if [[ -n "$UNIVERSAL_SRC" && -f "$UNIVERSAL_SRC" ]]; then
+              cp "$UNIVERSAL_SRC" "$OUT/AmneziaVPN_${VERSION}_${LABEL}_universal.apk"
+            else
+              cp "$ANDROID_BUILD/AmneziaVPN.apk" "$OUT/AmneziaVPN_${VERSION}_${LABEL}_universal.apk"
+            fi
+            for abi in "${SPLIT_ABIS[@]}"; do
+              cp "$GRADLE_APK_DIR"/*-"${abi}"-release.apk \
                 "$OUT/AmneziaVPN_${VERSION}_${LABEL}_${abi}.apk"
             done
           else
-            if [[ -f "$ANDROID_BUILD/AmneziaVPN.apk" ]]; then
-              cp "$ANDROID_BUILD/AmneziaVPN.apk" "$OUT/AmneziaVPN_${VERSION}_${LABEL}_${ABI}.apk"
+            SINGLE_SRC=$(ls "$GRADLE_APK_DIR"/*-release.apk 2>/dev/null | head -n 1 || true)
+            if [[ -n "$SINGLE_SRC" && -f "$SINGLE_SRC" ]]; then
+              cp "$SINGLE_SRC" "$OUT/AmneziaVPN_${VERSION}_${LABEL}_${ABI}.apk"
             else
-              cp "$ANDROID_BUILD/build/outputs/apk/oss/release/"*-release.apk \
-                "$OUT/AmneziaVPN_${VERSION}_${LABEL}_${ABI}.apk"
+              cp "$ANDROID_BUILD/AmneziaVPN.apk" "$OUT/AmneziaVPN_${VERSION}_${LABEL}_${ABI}.apk"
             fi
           fi
 
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}"
+          echo "=== Collected artifacts ==="
           ls -lh "$OUT"
           for apk in "$OUT"/*.apk; do
-            echo "=== Verifying signature: $apk ==="
-            "${ANDROID_HOME}/build-tools/${BUILD_TOOLS_VERSION}/apksigner" verify --print-certs "$apk"
+            echo "========================================"
+            echo "Verifying: $(basename "$apk")"
+            "$BUILD_TOOLS/zipalign" -c 4 "$apk"
+            "$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+            echo "zipalign (4B + 16KB): OK"
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$apk"
+            "$BUILD_TOOLS/aapt2" dump badging "$apk" | grep -E '^(package:|sdkVersion:|maxSdkVersion:|targetSdkVersion:|native-code:)'
+            sha256sum "$apk"
           done
 
-      - name: Run Android Gradle unit tests (if any)
+      - name: Run Android Gradle unit tests
         working-directory: deploy/build/client/android-build
         run: ./gradlew testOssReleaseUnitTest
 
       - name: Upload APK artifact(s)
         uses: actions/upload-artifact@v4
         with:
-          name: AmneziaVPN-fork-${{ steps.cfg.outputs.android_target }}-${{ steps.cfg.outputs.abi }}
+          name: AmneziaVPN-fork-${{ matrix.label }}-${{ needs.plan.outputs.abi }}
           path: deploy/artifacts/*.apk
           retention-days: 14
